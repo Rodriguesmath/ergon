@@ -1,5 +1,5 @@
 lang: 1
-effects: [exec:/bin/false*]
-exec /bin/false -> r
+effects: [exec:false*]
+exec false -> r
 assert $r.code == 0
 return "nunca"

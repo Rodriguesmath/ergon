@@ -1,4 +1,4 @@
 lang: 1
-effects: [exec:/bin/no-such-bin*]
-exec /bin/no-such-bin-123 -> r
+effects: [exec:no-such-bin*]
+exec no-such-bin-123 -> r
 return 0

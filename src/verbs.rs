@@ -90,6 +90,10 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
             }
         }
     }
+    // SEC-001: argv vazio pós-expansão de lista → code 2 (nunca indexar sem guarda)
+    if args.is_empty() {
+        return Err(vfail(2, err(line, "exec", "argv com 1+ elementos após expansão de lista", "lista vazia", "exec:", "verifique a fonte da lista (| .path) antes de expandir")));
+    }
     let argv0 = args[0].clone();
     let effect = format!("exec:{argv0}");
     let t0 = Instant::now();
@@ -98,11 +102,18 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
     let mut child = cmd.spawn().map_err(|e| {
         vfail(2, err(line, "exec", format!("spawn de {argv0}"), e.to_string(), &effect, "confira argv[0] (caminho absoluto ou no PATH)"))
     })?;
-    // leitores em threads: evita deadlock com output > buffer de pipe
+    // leitores em threads com cap 8MB (SEC-008); cap estourado → kill no poll
+    let capped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut so = child.stdout.take();
     let mut se = child.stderr.take();
-    let ho = std::thread::spawn(move || read_pipe(&mut so));
-    let he = std::thread::spawn(move || read_pipe(&mut se));
+    let ho = {
+        let capped = capped.clone();
+        std::thread::spawn(move || read_pipe_cap(&mut so, &capped))
+    };
+    let he = {
+        let capped = capped.clone();
+        std::thread::spawn(move || read_pipe_cap(&mut se, &capped))
+    };
     // poll try_wait 10ms; kill no deadline
     let deadline = budget_ms.map(|b| t0 + Duration::from_millis(b));
     let code: i32;
@@ -113,6 +124,12 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
                 let _ = child.wait();
                 return Err(vfail(2, err(line, "budget", "exec dentro do orçamento", format!("excedido ({:?} de {:?})", t0.elapsed(), budget_ms.map(Duration::from_millis).unwrap_or_default()), &effect, "aumente @budget ou verifique travamento do processo")));
             }
+        }
+        if capped.load(std::sync::atomic::Ordering::SeqCst) {
+            // captura > 8MB (SEC-008): mata para não travar o poll
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(vfail(2, err(line, "exec", "captura ≤ 8 MB", "out/err excederam 8 MB", &effect, "reduza a saída do processo (filtre com | .path)")));
         }
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -127,6 +144,9 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
     }
     let out = ho.join().unwrap_or_default();
     let errtxt = he.join().unwrap_or_default();
+    if out.len() > CAP_EXEC as usize || errtxt.len() > CAP_EXEC as usize {
+        return Err(vfail(2, err(line, "exec", "captura ≤ 8 MB", format!("out {} B / err {} B", out.len(), errtxt.len()), &effect, "reduza a saída do processo (filtre com | .path)")));
+    }
     let ms = t0.elapsed().as_millis() as u64;
     // trunc 15 linhas E 2KB SOMENTE se oversize; restante em spill (SPEC §4)
     let mut spills = Vec::new();
@@ -150,23 +170,68 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
     Ok(ExecRet { value: Value::Map(m), spills })
 }
 
-fn read_pipe<R: Read>(p: &mut Option<R>) -> String {
+/// caps anti-DoS (CONTRACTS §23.3)
+pub const CAP_READ: u64 = 8 * 1024 * 1024; // read de arquivo
+pub const CAP_EXEC: u64 = 8 * 1024 * 1024; // captura out/err do exec
+pub const CAP_HTTP_RESP: u64 = 2 * 1024 * 1024; // resposta http
+pub const CAP_HTTP_BODY: usize = 2 * 1024 * 1024; // body http
+
+fn read_pipe_cap<R: Read>(p: &mut Option<R>, capped: &std::sync::atomic::AtomicBool) -> String {
     match p {
         Some(h) => {
             let mut buf = Vec::new();
-            let _ = h.read_to_end(&mut buf);
+            let mut t = h.take(CAP_EXEC + 1);
+            let _ = t.read_to_end(&mut buf);
+            if buf.len() as u64 > CAP_EXEC {
+                capped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             String::from_utf8_lossy(&buf).into_owned()
         }
         None => String::new(),
     }
 }
 
+/// abre leitura com O_NOFOLLOW no componente final (SEC-004, CONTRACTS §23.1)
+fn open_read_nofollow(path: &str) -> std::io::Result<std::fs::File> {
+    let mut oo = std::fs::OpenOptions::new();
+    oo.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    oo.open(path)
+}
+
+/// abre escrita com O_NOFOLLOW no componente final (SEC-004); create_new na 1ª escrita (SEC-007)
+fn open_write_nofollow(path: &str, create: bool, create_new: bool, truncate: bool, append: bool) -> std::io::Result<std::fs::File> {
+    let mut oo = std::fs::OpenOptions::new();
+    oo.write(true).create(create).create_new(create_new).truncate(truncate).append(append);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    oo.open(path)
+}
+
 // ===== read (CONTRACTS 12) =====
 pub fn read(line: usize, path: &str, pipe: Option<&Pipe>) -> Result<Value, VFail> {
     let effect = format!("read:{path}");
-    let bytes = std::fs::read(path)
+    let f = open_read_nofollow(path)
         .map_err(|e| vfail(2, err(line, "read", path, e.to_string(), &effect, "confira o caminho do arquivo")))?;
-    let s = String::from_utf8(bytes).map_err(|_| {
+    // SEC-008: read ≤ 8 MB
+    let mut buf = Vec::new();
+    let n = {
+        let mut t = f.take(CAP_READ + 1);
+        t.read_to_end(&mut buf)
+            .map_err(|e| vfail(2, err(line, "read", path, e.to_string(), &effect, "confira o caminho do arquivo")))? as u64
+    };
+    let _ = n;
+    if buf.len() as u64 > CAP_READ {
+        return Err(vfail(2, err(line, "read", "≤ 8 MB", format!("{} bytes", buf.len()), &effect, "leia por partes ou filtre com | .path")));
+    }
+    let s = String::from_utf8(buf).map_err(|_| {
         vfail(2, err(line, "read", "texto UTF-8", "binário", &effect, "v0: somente texto UTF-8"))
     })?;
     match pipe {
@@ -242,16 +307,17 @@ pub fn write(line: usize, path: &str, op: &WVal) -> Result<Value, VFail> {
     let (bytes, mode) = match op {
         WVal::Set(c) => {
             let existia = std::path::Path::new(path).exists();
-            std::fs::write(path, c)
+            let mut f = open_write_nofollow(path, true, false, true, false)
+                .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
+            use std::io::Write as _;
+            f.write_all(c.as_bytes())
+                .and_then(|_| f.flush())
                 .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
             (c.len(), if existia { "replace" } else { "create" })
         }
         WVal::Append(c) => {
             use std::io::Write as _;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            let mut f = open_write_nofollow(path, true, false, false, true)
                 .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
             f.write_all(c.as_bytes())
                 .and_then(|_| f.flush())
@@ -260,14 +326,21 @@ pub fn write(line: usize, path: &str, op: &WVal) -> Result<Value, VFail> {
             (total, "append")
         }
         WVal::Replace { anchor, with } => {
-            let cur = std::fs::read_to_string(path)
+            // lê via O_NOFOLLOW (SEC-004)
+            let mut f = open_read_nofollow(path)
+                .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
+            let mut cur = String::new();
+            f.read_to_string(&mut cur)
                 .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
             let n = cur.matches(anchor).count();
             if n != 1 {
                 return Err(vfail(2, err(line, "write", "exatamente 1 ocorrência da âncora", format!("{n} ocorrências"), &effect, "âncora exata única; ajuste o trecho ou use write = expr")));
             }
             let novo = cur.replacen(anchor, with, 1);
-            std::fs::write(path, &novo)
+            let mut f = open_write_nofollow(path, false, false, true, false)
+                .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
+            f.write_all(novo.as_bytes())
+                .and_then(|_| f.flush())
                 .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
             (novo.len(), "edit")
         }
@@ -302,8 +375,21 @@ pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget
     let mname = method_name(method);
     let (https, host, port, pathq) = parse_url(line, url)?;
     let effect = format!("http:{host}");
+    // SEC-010: path/query e host sem espaço/CR/LF/controle antes de montar a request
+    check_url_clean(line, &host, &pathq, &effect)?;
     let budget = Duration::from_millis(budget_ms.max(1));
     let t0 = Instant::now();
+    // SEC-008: body ≤ 2 MB — validado ANTES de conectar
+    let body_json = match body {
+        Some(b) => {
+            let js = b.to_json();
+            if js.len() > CAP_HTTP_BODY {
+                return Err(vfail(2, err(line, "http", "body ≤ 2 MB", format!("{} bytes", js.len()), &effect, "reduza o body do POST")));
+            }
+            Some(js)
+        }
+        None => None,
+    };
     // resolve + connect (deadline = budget do verbo)
     let addr_txt = format!("{host}:{port}");
     let addr = addr_txt
@@ -311,6 +397,8 @@ pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget
         .map_err(|e| vfail(2, err(line, "http", &host, e.to_string(), &effect, "confira o host")))?
         .next()
         .ok_or_else(|| vfail(2, err(line, "http", &host, "endereço não resolvido", &effect, "confira o host")))?;
+    // SEC-006: política no IP FINAL resolvido — sem bypass por prefixo/DNS
+    ip_policy(line, addr.ip(), https, &host, &effect)?;
     let mut sock = TcpStream::connect_timeout(&addr, budget).map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
             vfail(2, err(line, "budget", "conexão dentro do orçamento", format!("timeout conectando {host}:{port}"), &effect, "aumente @budget ou confira o host"))
@@ -323,8 +411,7 @@ pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget
     let _ = sock.set_write_timeout(Some(rest));
     // request HTTP/1.1
     let mut req = format!("{mname} {pathq} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ergon/0.1\r\nAccept: application/json\r\nConnection: close\r\n");
-    if let Some(b) = body {
-        let js = b.to_json();
+    if let Some(js) = body_json {
         req.push_str("Content-Type: application/json\r\n");
         req.push_str(&format!("Content-Length: {}\r\n", js.len()));
         req.push_str("\r\n");
@@ -346,26 +433,37 @@ pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget
             .and_then(|_| tls.flush())
             .map_err(|e| vfail(2, err(line, "http", "envio", e.to_string(), &effect, "reaplique com @retry")))?;
         let mut buf = Vec::new();
-        match tls.read_to_end(&mut buf) {
-            Ok(_) => buf,
-            Err(e) if is_timeout(&e) => {
-                return Err(vfail(2, err(line, "budget", "resposta dentro do orçamento", format!("timeout lendo {host}"), &effect, "aumente @budget")))
+        {
+            // SEC-008: resposta ≤ 2 MB
+            let mut t = (&mut tls).take(CAP_HTTP_RESP + 1);
+            match t.read_to_end(&mut buf) {
+                Ok(_) => buf,
+                Err(e) if is_timeout(&e) => {
+                    return Err(vfail(2, err(line, "budget", "resposta dentro do orçamento", format!("timeout lendo {host}"), &effect, "aumente @budget")))
+                }
+                Err(e) => return Err(vfail(2, err(line, "http", "resposta", e.to_string(), &effect, "reaplique com @retry"))),
             }
-            Err(e) => return Err(vfail(2, err(line, "http", "resposta", e.to_string(), &effect, "reaplique com @retry"))),
         }
     } else {
         sock.write_all(req.as_bytes())
             .and_then(|_| sock.flush())
             .map_err(|e| vfail(2, err(line, "http", "envio", e.to_string(), &effect, "reaplique com @retry")))?;
         let mut buf = Vec::new();
-        match sock.read_to_end(&mut buf) {
-            Ok(_) => buf,
-            Err(e) if is_timeout(&e) => {
-                return Err(vfail(2, err(line, "budget", "resposta dentro do orçamento", format!("timeout lendo {host}"), &effect, "aumente @budget")))
+        {
+            // SEC-008: resposta ≤ 2 MB
+            let mut t = (&mut sock).take(CAP_HTTP_RESP + 1);
+            match t.read_to_end(&mut buf) {
+                Ok(_) => buf,
+                Err(e) if is_timeout(&e) => {
+                    return Err(vfail(2, err(line, "budget", "resposta dentro do orçamento", format!("timeout lendo {host}"), &effect, "aumente @budget")))
+                }
+                Err(e) => return Err(vfail(2, err(line, "http", "resposta", e.to_string(), &effect, "reaplique com @retry"))),
             }
-            Err(e) => return Err(vfail(2, err(line, "http", "resposta", e.to_string(), &effect, "reaplique com @retry"))),
         }
     };
+    if resp.len() as u64 > CAP_HTTP_RESP {
+        return Err(vfail(2, err(line, "http", "resposta ≤ 2 MB", format!("{} bytes capturados", resp.len()), &effect, "reduza a resposta do servidor")));
+    }
     let ms = t0.elapsed().as_millis() as u64;
     let (status, body_txt) = parse_resp(line, &resp, &effect, method)?;
     let json = Value::from_json(&body_txt).unwrap_or(Value::Null);
@@ -442,8 +540,45 @@ fn split_host_port(s: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// SEC-006: loopback = host EXATO {127.0.0.1, localhost, ::1} (sem prefixo)
 fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.starts_with("127.")
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+/// SEC-006: política no IP FINAL resolvido — bloqueia metadata/link-local/ unspecified e re-checa loopback p/ plain-http
+fn ip_policy(line: usize, ip: std::net::IpAddr, https: bool, host: &str, effect: &str) -> Result<(), VFail> {
+    let (block, why) = match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 169 && o[1] == 254 {
+                (true, "169.254.0.0/16 (cloud metadata) bloqueado")
+            } else if o[0] == 0 {
+                (true, "0.0.0.0/8 bloqueado")
+            } else {
+                (false, "")
+            }
+        }
+        std::net::IpAddr::V6(_) => (false, ""),
+    };
+    if block {
+        return Err(vfail(3, err(line, "http", "IP destino permitido", format!("{host} → {ip}: {why}"), effect, "use um host público/granted")));
+    }
+    if !https && !ip.is_loopback() {
+        return Err(vfail(3, err(line, "http", "plain-http somente em loopback (IP resolvido)", format!("{host} → {ip}"), effect, "use https:// ou um host loopback real")));
+    }
+    Ok(())
+}
+
+/// SEC-010: host e path/query sem espaço/CR/LF/controle (request-line íntegra)
+fn check_url_clean(line: usize, host: &str, pathq: &str, effect: &str) -> Result<(), VFail> {
+    let dirty = |s: &str| s.bytes().any(|b| b == b' ' || b == b'\r' || b == b'\n' || b < 0x21 || b == 0x7f);
+    if dirty(host) {
+        return Err(vfail(2, err(line, "http", "host sem espaço/controle", host.to_string(), effect, "confira a URL")));
+    }
+    if dirty(pathq) {
+        return Err(vfail(2, err(line, "http", "path/query sem espaço/CR/LF/controle", pathq.to_string(), effect, "encode os caracteres (%20, %0D)")));
+    }
+    Ok(())
 }
 
 /// resposta HTTP/1.1 bruta → (status, body-texto)

@@ -92,7 +92,7 @@ nl ::= "\n""#;
 
 pub fn parse(src: &str) -> Result<Script, ErrJson> {
     let toks = lex(src)?;
-    let mut p = P { t: toks, i: 0 };
+    let mut p = P { t: toks, i: 0, depth: 0 };
     p.script()
 }
 
@@ -105,10 +105,15 @@ pub fn grammar_gbnf() -> &'static str {
 
 const VERBS: &[&str] = &["exec", "read", "write", "http", "assert", "parallel"];
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+/// SEC-002: profundidade máxima de parse (map/expr/parallel aninhados)
+const MAX_DEPTH: usize = 64;
+/// CONTRACTS §23.3: branches de parallel ≤ 64
+const MAX_BRANCHES: usize = 64;
 
 struct P {
     t: Vec<Tok>,
     i: usize,
+    depth: usize,
 }
 
 /// texto bruto de um Expr — reconstrução fonte (mensagens de erro/display)
@@ -377,6 +382,11 @@ impl P {
             },
             "read" | "write" => match rest {
                 Some(r) if !r.is_empty() => {
+                    // SEC-003 (§23.1): grant glob sujo é rejeitado na origem —
+                    // path_clean é o chokepoint do runtime; parser não deixa nascer
+                    if !path_clean(&r) {
+                        return Err(perr(l, "grant read/write com path relativo limpo", &format!("{kind}:{r}"), "sem `..`/`.`/absoluto/`//`; ex.: src/**"));
+                    }
                     if kind == "read" {
                         Ok(Grant::ReadGlob(r))
                     } else {
@@ -404,7 +414,20 @@ impl P {
     }
 
     // ===== statements =====
+    /// SEC-002: recursão de stmt (parallel aninhado) com teto de profundidade
     fn stmt(&mut self) -> Result<Stmt, ErrJson> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            let d = self.depth;
+            self.depth -= 1;
+            return Err(perr(self.line(), "profundidade ≤ 64 (map/expr/parallel aninhados)", &format!("profundidade {d}"), "profundidade maxima 64"));
+        }
+        let r = self.stmt_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn stmt_inner(&mut self) -> Result<Stmt, ErrJson> {
         let pk = self.peek().map(|t| (t.kind.clone(), t.line));
         match pk {
             Some((TokKind::Word(w), l)) if VERBS.contains(&w.as_str()) => match w.as_str() {
@@ -616,6 +639,9 @@ impl P {
         if branches.is_empty() {
             return Err(perr(line, "≥1 branch no parallel", "[]", "parallel mapeia branches nomeadas: a: exec …"));
         }
+        if branches.len() > MAX_BRANCHES {
+            return Err(perr(line, "≤ 64 branches no parallel", &format!("{} branches", branches.len()), "divida em mais de um parallel"));
+        }
         let bind = Some(self.bind_req("parallel")?);
         self.expect_nl()?;
         Ok(Stmt { line, kind: StmtKind::Parallel { branches, bind } })
@@ -791,7 +817,20 @@ impl P {
     }
 
     // ===== exprs =====
+    /// SEC-002: recursão de expr (map aninhado) com teto de profundidade
     fn expr(&mut self) -> Result<Expr, ErrJson> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            let d = self.depth;
+            self.depth -= 1;
+            return Err(perr(self.line(), "profundidade ≤ 64 (map/expr/parallel aninhados)", &format!("profundidade {d}"), "profundidade maxima 64"));
+        }
+        let r = self.expr_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn expr_inner(&mut self) -> Result<Expr, ErrJson> {
         let t = self.bump().ok_or_else(|| perr(self.last_line(), "expr (literal|$ident|map)", "EOF", "aspas faltando"))?;
         let l = t.line;
         let atom = match t.kind {

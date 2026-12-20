@@ -215,7 +215,7 @@ impl<'a> An<'a> {
             Expr::Literal(Value::Str(a)) => {
                 let ok = self.grants.iter().any(|g| match g {
                     Grant::ExecAny => true,
-                    Grant::ExecPrefix(p) => glob_match(p, a),
+                    Grant::ExecPrefix(p) => crate::types::exec_match(p, a),
                     _ => false,
                 });
                 if !ok {
@@ -249,6 +249,19 @@ impl<'a> An<'a> {
     fn grant_rw(&mut self, line: usize, kind: &str, path: &Expr, blocked: &str) {
         match path {
             Expr::Literal(Value::Str(p)) => {
+                // SEC-003: path sujo nunca casa grant (chokepoint path_clean);
+                // erro honesto — não sugerir grant que jamais casaria
+                if !path_clean(p) {
+                    self.err(
+                        line,
+                        "grant",
+                        "path relativo limpo (sem `..`/`.`/absoluto/`//`)",
+                        &format!("path = \"{p}\""),
+                        blocked,
+                        "v0 só aceita path relativo limpo (SEC-003)",
+                    );
+                    return;
+                }
                 let ok = self.grants.iter().any(|g| match g {
                     Grant::ReadGlob(gg) if kind == "read" => glob_match(gg, p),
                     Grant::WriteGlob(gg) if kind == "write" => glob_match(gg, p),
@@ -465,11 +478,11 @@ mod tests {
     fn parallel_e_1_step_sched_par() {
         let br = |name: &str, kind: StmtKind| Branch { name: name.into(), stmt: Box::new(stmt(4, kind)) };
         let sc = script(
-            vec![Grant::ExecPrefix("/bin/echo*".into())],
+            vec![Grant::ExecPrefix("echo*".into())],
             vec![stmt(3, StmtKind::Parallel {
                 branches: vec![
-                    br("unit", StmtKind::Exec { argv: vec![s("/bin/echo")], guards: vec![], bind: None }),
-                    br("e2e", StmtKind::Exec { argv: vec![s("/bin/echo")], guards: vec![], bind: Some("in".into()) }),
+                    br("unit", StmtKind::Exec { argv: vec![s("echo")], guards: vec![], bind: None }),
+                    br("e2e", StmtKind::Exec { argv: vec![s("echo")], guards: vec![], bind: Some("in".into()) }),
                 ],
                 bind: Some("rs".into()),
             })],

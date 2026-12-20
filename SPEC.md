@@ -103,7 +103,7 @@ write PATH = expr          # replace-or-create
 write PATH += expr         # append (string)
 write PATH replace ANCORA with NOVA   # edição por âncora de conteúdo
 ```
-- Efeito: `write:path`. Grant por glob; path fora do grant = code `3`.
+- Efeito: `write:path`. Grant por glob; **paths: apenas relativos limpos — sem segmentos `.`/`..`, sem absoluto** (chokepoint `glob_match`: path sujo não casa grant algum).
 - Edição: âncora exata, match único. 0 matches OU >1 matches = falha explícita `code 2` com `fix_hint` apontando ocorrências — nunca fuzzy, nunca aplicar por adivinhação (§D23; D36/D37/D38).
 - Retorno: `{path, bytes, mode: "create"|"replace"|"append"|"edit"}`.
 
@@ -111,7 +111,7 @@ write PATH replace ANCORA with NOVA   # edição por âncora de conteúdo
 ```
 http METHOD URL [json expr] pipe? -> r    (bind obrigatório; METHOD ∈ GET POST PUT PATCH DELETE HEAD)
 ```
-- **HTTPS only** no v0 (§D16 security smells, D27). URL sem esquema = https implícito; `http://` aceito SOMENTE em loopback (`127.0.0.1`, `localhost`, `::1`) — remoto plain-http = code `3` em runtime (validação no momento do uso, §D11).
+- **HTTPS only** no v0 (§D16 security smells, D27). URL sem esquema = https implícito; `http://` aceito SOMENTE em loopback (`127.0.0.1`, `localhost`, `::1`) **com re-check do IP resolvido** — remoto plain-http = code `3` em runtime (validação no momento do uso, §D11); ranges 169.254.0.0/16 (cloud metadata) e 0.0.0.0/8 bloqueados.
 - Efeito: `http:host`. Grant por host.
 - `json expr`: body JSON serializado no parse (validação antes de enviar), `content-type: application/json`.
 - Retorno: `{status: number, json: any|null, ms: number}`. Timeout default 30s; `@budget` sobrepõe.

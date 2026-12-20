@@ -31,11 +31,35 @@ pub fn inline(s: &str) -> String {
 }
 
 /// Escreve spill em <state_dir>/runs/<run_id>/<nome> e devolve o path da referencia.
+/// SEC-004: O_NOFOLLOW no final; SEC-007: create_new na 1ª escrita do run.
 pub fn write(state_dir: &Path, run_id: &str, nome: &str, conteudo: &str) -> Result<PathBuf, String> {
+    if !crate::journal::valid_run_id(run_id) {
+        return Err(format!("run_id inválido: {run_id}"));
+    }
+    // nome limpo: sem / ou .. (chamadas internas usam stepN/return)
+    if nome.is_empty() || nome.contains('/') || nome.contains("..") || nome.starts_with('.') {
+        return Err(format!("nome de spill inválido: {nome}"));
+    }
     let dir = state_dir.join("runs").join(run_id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("spill dir: {e}"))?;
     let path = dir.join(nome);
-    std::fs::write(&path, conteudo).map_err(|e| format!("spill write: {e}"))?;
+    let mut oo = std::fs::OpenOptions::new();
+    oo.write(true).create(true).truncate(true);
+    let first = !path.exists();
+    if first {
+        oo.create_new(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    let mut f = oo.open(&path).map_err(|e| format!("spill write: {e}"))?;
+    use std::io::Write as _;
+    f.write_all(conteudo.as_bytes())
+        .and_then(|_| f.flush())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("spill write: {e}"))?;
     Ok(path)
 }
 

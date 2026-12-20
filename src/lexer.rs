@@ -30,6 +30,12 @@ pub fn trunc(s: &str) -> String {
     }
 }
 
+// ===== caps anti-DoS (sec-audit SEC-008; CONTRACTS §23.3) =====
+/// script ≤ 1 MB (bytes)
+pub const MAX_SCRIPT: usize = 1_048_576;
+/// linha ≤ 64 KB (65536 chars)
+pub const MAX_LINE: usize = 65_536;
+
 /// palavras reservadas — NÃO podem ser IDENT (SPEC §2)
 pub const RESERVED: &[&str] = &[
     "exec", "read", "write", "http", "assert", "parallel", "return", "effects", "lang",
@@ -160,19 +166,27 @@ struct Lx {
     i: usize,
     line: usize,
     path_mode: bool,
+    line_start: usize,
 }
 
-/// tokeniza o script; 1º erro léxico aborta (SPEC §6)
+/// tokeniza o script; 1º erro léxico aborta (SPEC §6).
+/// Caps de entrada (SEC-008): script > 1 MB ou linha > 64 KB → rule parse
+/// com a medida no `got`; aborta ANTES de materializar trabalho pesado.
 pub fn lex(src: &str) -> Result<Vec<Tok>, ErrJson> {
+    if src.len() > MAX_SCRIPT {
+        return Err(perr(1, "script ≤ 1 MB (1048576 bytes)", &format!("{} bytes", src.len()), "divida o script (1 linha = 1 efeito; return grande vai pro spill)"));
+    }
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut lx = Lx { cs: src.chars().collect(), i: 0, line: 1, path_mode: false };
+    let mut lx = Lx { cs: src.chars().collect(), i: 0, line: 1, path_mode: false, line_start: 0 };
     let mut out: Vec<Tok> = Vec::new();
     while lx.i < lx.cs.len() {
         let c = lx.cs[lx.i];
         if c == '\n' {
+            lx.close_line()?;
             out.push(Tok { kind: TokKind::Nl, line: lx.line });
             lx.i += 1;
             lx.line += 1;
+            lx.line_start = lx.i;
             continue;
         }
         if c == '#' {
@@ -199,10 +213,21 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, ErrJson> {
         }
         out.push(t);
     }
+    // última linha (sem \n final)
+    lx.close_line()?;
     Ok(out)
 }
 
 impl Lx {
+    /// linha ≤ 64 KB (SEC-008): aborta com a medida no `got`
+    fn close_line(&mut self) -> Result<(), ErrJson> {
+        let llen = self.i - self.line_start;
+        if llen > MAX_LINE {
+            return Err(perr(self.line, "linha ≤ 64 KB (65536 chars)", &format!("{llen} chars"), "quebre a linha (1 linha = 1 efeito)"));
+        }
+        Ok(())
+    }
+
     fn peek(&self, k: usize) -> Option<char> {
         self.cs.get(self.i + k).copied()
     }
@@ -694,6 +719,22 @@ mod tests {
         assert_eq!(kinds("cargo"), vec![TokKind::Ident("cargo".into())]);
         assert_eq!(kinds("Cargo.toml"), vec![TokKind::Word("Cargo.toml".into())]);
         assert_eq!(kinds("not"), vec![TokKind::Word("not".into())]);
+    }
+
+    #[test]
+    fn caps_anti_dos_sec008() {
+        // script > 1 MB: medida no got, aborta antes de materializar
+        let e = lex(&"x".repeat(MAX_SCRIPT + 1)).unwrap_err();
+        assert_eq!(e.rule, "parse");
+        assert_eq!(e.line, 1);
+        assert!(e.got.contains(&format!("{}", MAX_SCRIPT + 1)), "got={}", e.got);
+        assert!(e.got.contains("bytes"));
+        // linha > 64 KB
+        let e = lex(&format!("exec {}", "x".repeat(MAX_LINE))).unwrap_err();
+        assert!(e.expected.contains("64 KB"));
+        assert!(e.got.contains(&format!("{} chars", MAX_LINE + 5)));
+        // linha exatamente no limite: ok
+        assert!(lex(&format!("exec {}", "x".repeat(MAX_LINE - 5))).is_ok());
     }
 
     #[test]

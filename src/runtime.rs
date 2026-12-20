@@ -280,7 +280,7 @@ fn host_of(url: &str) -> String {
 fn grant_exec_ok(grants: &[Grant], argv0: &str) -> bool {
     grants.iter().any(|g| match g {
         Grant::ExecAny => true,
-        Grant::ExecPrefix(p) => glob_match(p, argv0),
+        Grant::ExecPrefix(p) => crate::types::exec_match(p, argv0),
         _ => false,
     })
 }
@@ -368,7 +368,47 @@ fn as_fail(step: usize, verb: &'static str, effect: String, args: Value, started
 }
 
 // ===== verbos: 1 tentativa =====
-fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ctx, spill_base: &str, attempt: u32) -> Result<StepVal, RFail> {
+/// SEC-009/WAL (§23.2): registro "start" com fsync ANTES do efeito
+fn wal_start(
+    jr: &mut Option<&mut journal::Journal>,
+    step: usize,
+    verb: &'static str,
+    effect: &str,
+    args: &Value,
+    attempt: u32,
+    started_ms: u64,
+    line: usize,
+    blocked: &str,
+) -> Result<(), RFail> {
+    if let Some(j) = jr.as_deref_mut() {
+        let rec = JournalRecord {
+            seq: j.next_seq,
+            phase: "start".into(),
+            step,
+            verb: verb.to_string(),
+            effect: effect.to_string(),
+            args_hash: journal::args_hash(verb, effect, args),
+            attempt,
+            started_ms,
+            ended_ms: started_ms,
+            nondet: None,
+            result: Value::Null,
+            spill: None,
+        };
+        if let Err(e) = j.append(&rec) {
+            // sem registro start, sem efeito (WAL: nunca aplica sem testemunho)
+            return Err(RFail {
+                code: 3,
+                ej: verbs::err(line, "journal", "journal gravável (registro start)", e, blocked, "verifique o state dir .ergon/"),
+                recs: vec![],
+            });
+        }
+        j.next_seq += 1;
+    }
+    Ok(())
+}
+
+fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ctx, spill_base: &str, attempt: u32, jr: &mut Option<&mut journal::Journal>) -> Result<StepVal, RFail> {
     let line = stmt.line;
     let started = now_ms();
     match &stmt.kind {
@@ -393,6 +433,8 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 };
                 return Err(as_fail(step, "exec", effect, args, started, &vf));
             }
+            // WAL: start fsync ANTES do spawn
+            wal_start(jr, step, "exec", &effect, &args, attempt, started, line, ctx.blocked)?;
             let budget = verb_budget(stmt, ctx, false);
             match verbs::exec(line, &vals, budget, spill_base) {
                 Ok(r) => {
@@ -425,6 +467,8 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 };
                 return Err(as_fail(step, "read", effect, args, started, &vf));
             }
+            // WAL: start fsync ANTES do fs::read
+            wal_start(jr, step, "read", &effect, &args, attempt, started, line, ctx.blocked)?;
             match verbs::read(line, &p, pipe.as_ref()) {
                 Ok(v) => {
                     let mut rec = rec_ok(step, "read", effect, args, v.clone(), vec![], started);
@@ -487,6 +531,8 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 WriteOp::Append(_) => "append".to_string(),
                 WriteOp::Replace { .. } => "replace".to_string(),
             }))]);
+            // WAL: start fsync ANTES do fs::write (valores já resolvidos)
+            wal_start(jr, step, "write", &effect, &args, attempt, started, line, ctx.blocked)?;
             match verbs::write(line, &p, &wv) {
                 Ok(v) => {
                     let mut rec = rec_ok(step, "write", effect, args, v.clone(), vec![], started);
@@ -527,6 +573,8 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 None => None,
             };
             let budget = verb_budget(stmt, ctx, true);
+            // WAL: start fsync ANTES da rede
+            wal_start(jr, step, "http", &effect, &args, attempt, started, line, ctx.blocked)?;
             match verbs::http(line, *method, &u, b.as_ref(), budget.unwrap_or(30_000)) {
                 Ok(hv) => {
                     // pipe do http aplica-se ao campo json do retorno (SPEC ex.3)
@@ -567,7 +615,7 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
 }
 
 /// verbo com guards: when-skip, retry 250ms·2^(n-1), budget por tentativa
-fn verb_with_guards(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ctx, spill_base: &str) -> Result<StepVal, RFail> {
+fn verb_with_guards(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ctx, spill_base: &str, jr: &mut Option<&mut journal::Journal>) -> Result<StepVal, RFail> {
     let line = stmt.line;
     let guards = guards_of(stmt);
     // when ANTES do verbo (CONTRACTS 8)
@@ -597,7 +645,7 @@ fn verb_with_guards(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx
                 });
             }
         }
-        match verb_one_shot(stmt, step, env, ctx, spill_base, attempt) {
+        match verb_one_shot(stmt, step, env, ctx, spill_base, attempt, jr) {
             Ok(mut sv) => {
                 recs.append(&mut sv.recs);
                 return Ok(StepVal { val: sv.val, recs });
@@ -677,11 +725,19 @@ fn do_assert(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, blocked: &
 }
 
 /// parallel — std::thread por branch; ordem de conclusão = nondet; merge por nome (CONTRACTS 14)
-fn do_parallel(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ctx) -> Result<StepVal, RFail> {
+fn do_parallel(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ctx, jr: &mut Option<&mut journal::Journal>) -> Result<StepVal, RFail> {
     let StmtKind::Parallel { branches, .. } = &stmt.kind else {
         return Err(RFail { code: 3, ej: verbs::err(stmt.line, "parse", "parallel", "stmt não-parallel", ctx.blocked, "erro interno"), recs: vec![] });
     };
     let started = now_ms();
+    let args = Value::Map(
+        branches
+            .iter()
+            .map(|b| (b.name.clone(), Value::Str(effect_hint(&b.stmt))))
+            .collect(),
+    );
+    // WAL: start fsync ANTES de spawnar branches
+    wal_start(jr, step, "parallel", "parallel", &args, 1, started, stmt.line, ctx.blocked)?;
     let (tx, rx) = mpsc::channel::<(String, Result<StepVal, RFail>)>();
     std::thread::scope(|s| {
         for b in branches {
@@ -714,7 +770,7 @@ fn do_parallel(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ct
                         recs: vec![],
                     }),
                     StmtKind::Assert { .. } => do_assert(&b.stmt, step, &benv, bctx.blocked),
-                    _ => verb_with_guards(&b.stmt, step, &benv, &bctx, &spill_base),
+                    _ => verb_with_guards(&b.stmt, step, &benv, &bctx, &spill_base, &mut None),
                 };
                 let out = match res {
                     Ok(sv) => {
@@ -767,12 +823,6 @@ fn do_parallel(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &Ct
         "order",
         Value::List(order.iter().map(|n| Value::Str(n.clone())).collect()),
     )]);
-    let args = Value::Map(
-        branches
-            .iter()
-            .map(|b| (b.name.clone(), Value::Str(effect_hint(&b.stmt))))
-            .collect(),
-    );
     let mut base_rec = StepRec {
         step,
         verb: "parallel",
@@ -880,6 +930,7 @@ impl<'a> Rt<'a> {
             for rec in &recs {
                 let jr = JournalRecord {
                     seq,
+                    phase: "end".into(),
                     step: rec.step,
                     verb: rec.verb.to_string(),
                     effect: rec.effect.clone(),
@@ -919,6 +970,7 @@ impl<'a> Rt<'a> {
                 for rec in &recs {
                     let jr = JournalRecord {
                         seq,
+                        phase: "end".into(),
                         step: rec.step,
                         verb: rec.verb.to_string(),
                         effect: rec.effect.clone(),
@@ -1003,13 +1055,16 @@ impl<'a> Rt<'a> {
                     };
                 }
             }
-            let res = match &stmt.kind {
-                StmtKind::Assert { .. } => {
-                    let blocked_next = blocked_effects(self.script, i, false);
-                    do_assert(stmt, step_no, &self.idents, &blocked_next)
+            let res = {
+                let mut jr = self.journal.as_mut();
+                match &stmt.kind {
+                    StmtKind::Assert { .. } => {
+                        let blocked_next = blocked_effects(self.script, i, false);
+                        do_assert(stmt, step_no, &self.idents, &blocked_next)
+                    }
+                    StmtKind::Parallel { .. } => do_parallel(stmt, step_no, &self.idents, &ctx, &mut jr),
+                    _ => verb_with_guards(stmt, step_no, &self.idents, &ctx, &format!("step{step_no}"), &mut jr),
                 }
-                StmtKind::Parallel { .. } => do_parallel(stmt, step_no, &self.idents, &ctx),
-                _ => verb_with_guards(stmt, step_no, &self.idents, &ctx, &format!("step{step_no}")),
             };
             self.steps_done += 1;
             match res {

@@ -95,10 +95,37 @@ pub struct Journal {
     pub next_seq: u64,
 }
 
+/// SEC-007: run_id válido = ^r-[0-9a-f]{12}$ — antes de QUALQUER join
+pub fn valid_run_id(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("r-") else { return false };
+    hex.len() == 12 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// abre escrita com O_NOFOLLOW no componente final (SEC-004); create_new na 1ª escrita (SEC-007)
+fn open_write_nofollow(path: &Path, create: bool, create_new: bool, truncate: bool, append: bool) -> Result<File, String> {
+    let mut oo = OpenOptions::new();
+    oo.write(true).create(create).create_new(create_new).truncate(truncate).append(append);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    oo.open(path).map_err(|e| format!("open {}: {e}", path.display()))
+}
+
 impl Journal {
     pub fn open(state_dir: &Path, run_id: &str) -> Result<Journal, String> {
+        if !valid_run_id(run_id) {
+            return Err(format!("run_id inválido: {run_id}"));
+        }
         let dir = state_dir.join("runs").join(run_id);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("journal dir: {e}"))?;
+        // pais são infra (create_dir_all); run dir é exclusivo (SEC-007) — retomada = AlreadyExists ok
+        std::fs::create_dir_all(state_dir.join("runs")).map_err(|e| format!("journal dir: {e}"))?;
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("journal dir: {e}")),
+        }
         let path = dir.join("journal.jsonl");
         // seq continua de onde a run parou (resume)
         let mut next = 1u64;
@@ -109,15 +136,21 @@ impl Journal {
                 }
             }
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("journal open: {e}"))?;
+        // 1ª escrita do run: create_new exclusivo (SEC-007); depois append (SEC-004 O_NOFOLLOW)
+        let file = match open_write_nofollow(&path, true, true, false, true) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.contains("Already exists") || e.contains("File exists") {
+                    open_write_nofollow(&path, false, false, false, true)?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         Ok(Journal { file, next_seq: next })
     }
 
-    /// append + fsync (sync_all) — WAL v0: registro completo apos o efeito.
+    /// append + fsync (sync_all) — WAL (§23.2): "start" ANTES do efeito, "end" depois.
     pub fn append(&mut self, rec: &JournalRecord) -> Result<(), String> {
         let line = serde_json::to_string(rec).map_err(|e| format!("journal ser: {e}"))?;
         self.file
@@ -143,10 +176,24 @@ fn cp_path(state_dir: &Path, run_id: &str) -> PathBuf {
 }
 
 /// fsync antes de iniciar o passo N+1 (v0: grava apos concluir passo N).
+/// SEC-007: create_new na 1ª escrita; SEC-004: O_NOFOLLOW sempre.
 pub fn write_checkpoint(state_dir: &Path, run_id: &str, cp: &Checkpoint) -> Result<(), String> {
+    if !valid_run_id(run_id) {
+        return Err(format!("run_id inválido: {run_id}"));
+    }
     let path = cp_path(state_dir, run_id);
     let json = serde_json::to_string(cp).map_err(|e| format!("checkpoint ser: {e}"))?;
-    let mut f = File::create(&path).map_err(|e| format!("checkpoint create: {e}"))?;
+    // 1ª escrita exclusiva; retomada: truncate normal
+    let mut f = match open_write_nofollow(&path, false, true, false, false) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.contains("Already exists") || e.contains("File exists") {
+                open_write_nofollow(&path, false, false, true, false)?
+            } else {
+                return Err(e);
+            }
+        }
+    };
     f.write_all(json.as_bytes())
         .and_then(|_| f.flush())
         .and_then(|_| f.sync_all())
@@ -154,6 +201,9 @@ pub fn write_checkpoint(state_dir: &Path, run_id: &str, cp: &Checkpoint) -> Resu
 }
 
 pub fn read_checkpoint(state_dir: &Path, run_id: &str) -> Option<Checkpoint> {
+    if !valid_run_id(run_id) {
+        return None;
+    }
     let path = cp_path(state_dir, run_id);
     let txt = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&txt).ok()

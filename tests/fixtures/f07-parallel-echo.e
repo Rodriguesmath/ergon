@@ -1,8 +1,8 @@
 lang: 1
-effects: [exec:/bin/echo*]
+effects: [exec:echo*]
 parallel [
-  a: exec /bin/echo "alpha"
-  b: exec /bin/echo "beta"
+  a: exec echo "alpha"
+  b: exec echo "beta"
 ] -> rs
 assert $rs.a.code == 0
 assert $rs.b.code == 0

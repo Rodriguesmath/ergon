@@ -1,7 +1,9 @@
 //! FRONT (impl-front): testes de integração — lexer/parser/analyze.
-//! SPEC §9: os 10 padrões canônicos ajustados a comandos herméticos
-//! (/bin/echo, 127.0.0.1:8123 do tests/serve.py). Front não executa nada:
+//! SPEC §9: os 10 padrões canônicos em comandos herméticos (echo/true via PATH,
+//! 127.0.0.1:8123 do tests/serve.py; argv0 RELATIVO — path_clean é chokepoint
+//! de grants, absoluto nunca casa ExecPrefix). Front não executa nada:
 //! só parse + analyze (CONTRACTS: testes do back constroem AST à mão).
+//! Hardening: SEC-002 (profundidade 64), SEC-008 (1MB/64KB), §23.1 (grants limpos).
 
 use ergon::analyze::analyze;
 use ergon::parser::{grammar_ebnf, grammar_gbnf, parse};
@@ -24,10 +26,10 @@ fn bad(src: &str) -> ErrJson {
 
 const P1: &str = "\
 lang: 1
-effects: [exec:/bin/echo*]
-exec /bin/echo building -> b
+effects: [exec:echo*]
+exec echo building -> b
 assert $b.code == 0
-exec /bin/echo testing -> t
+exec echo testing -> t
 assert $t.code == 0
 return {tests: $t.out}";
 
@@ -60,18 +62,18 @@ return \"edited\"";
 
 const P6: &str = "\
 lang: 1
-effects: [exec:/bin/echo*]
+effects: [exec:echo*]
 parallel [
-  unit: exec /bin/echo u
-  e2e: exec /bin/echo e @budget 120s
+  unit: exec echo u
+  e2e: exec echo e @budget 120s
 ] -> rs
 assert $rs.unit.code == 0
 return {unit: $rs.unit.code, e2e: $rs.e2e.code}";
 
 const P7: &str = "\
 lang: 1
-effects: [exec:/bin/echo*, read:target/report.json]
-exec /bin/echo rerun @retry 3 @budget 90s -> f
+effects: [exec:echo*, read:target/report.json]
+exec echo rerun @retry 3 @budget 90s -> f
 assert $f.code == 0
 read target/report.json | .summary.passed -> p
 return $p";
@@ -92,8 +94,8 @@ return $deps";
 
 const P10: &str = "\
 lang: 1
-effects: [exec:/bin/echo*, http:127.0.0.1, write:dist/*]
-exec /bin/echo step1
+effects: [exec:echo*, http:127.0.0.1, write:dist/*]
+exec echo step1
 http GET 127.0.0.1:8123/deploy | .ok -> ok
 write dist/done = $ok
 return $ok";
@@ -105,7 +107,7 @@ fn padrao_1_build_test() {
     let p = plan(P1);
     clean(&p, "P1");
     assert_eq!(p.steps.len(), 4); // return não é step
-    assert_eq!(p.steps[0].effect, "exec:/bin/echo");
+    assert_eq!(p.steps[0].effect, "exec:echo");
     assert_eq!(p.steps[1].effect, "assert");
     assert!(matches!(p.steps[0].verb, VerbTag::Exec));
     assert!(p.gates.is_empty()); // sem write/http
@@ -257,30 +259,30 @@ fn neg_controle_de_fluxo_fora_do_v0() {
 #[test]
 fn neg_estrutura_script() {
     // sem return
-    assert!(bad("lang: 1\neffects: []\nexec /bin/echo x -> v").expected.contains("return"));
+    assert!(bad("lang: 1\neffects: []\nexec echo x -> v").expected.contains("return"));
     // statement após return
-    assert!(bad("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x -> v\nreturn 1\nexec /bin/echo y -> w").expected.contains("última linha"));
+    assert!(bad("lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn 1\nexec echo y -> w").expected.contains("última linha"));
     // zero statements
     assert!(bad("lang: 1\neffects: []\nreturn 1").expected.contains("statement"));
     // sem header
-    assert!(bad("exec /bin/echo x\nreturn 1").expected.contains("lang"));
+    assert!(bad("exec echo x\nreturn 1").expected.contains("lang"));
     // lang errado
-    assert!(bad("lang: 2\neffects: []\nexec /bin/echo x -> v\nreturn 1").fix_hint.contains("lang: 1"));
+    assert!(bad("lang: 2\neffects: []\nexec echo x -> v\nreturn 1").fix_hint.contains("lang: 1"));
     // verbo no lugar do header
-    assert!(bad("effects: []\nlang: 1\nexec /bin/echo x -> v\nreturn 1").expected.contains("lang"));
+    assert!(bad("effects: []\nlang: 1\nexec echo x -> v\nreturn 1").expected.contains("lang"));
 }
 
 #[test]
 fn neg_lexico_basico() {
     // string sem fechar
-    assert_eq!(bad("lang: 1\neffects: []\nexec /bin/echo \"x -> v\nreturn 1").rule, "parse");
+    assert_eq!(bad("lang: 1\neffects: []\nexec echo \"x -> v\nreturn 1").rule, "parse");
     // $ sem ident
-    let e = bad("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo $ -> v\nreturn 1");
+    let e = bad("lang: 1\neffects: [exec:echo*]\nexec echo $ -> v\nreturn 1");
     assert!(e.expected.contains("$ident"));
     // DUR inválida em guard
-    assert!(bad("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x @budget 90 -> v\nreturn 1").expected.contains("DUR"));
+    assert!(bad("lang: 1\neffects: [exec:echo*]\nexec echo x @budget 90 -> v\nreturn 1").expected.contains("DUR"));
     // retry > 3
-    assert!(bad("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x @retry 5 -> v\nreturn 1").expected.contains("0-3"));
+    assert!(bad("lang: 1\neffects: [exec:echo*]\nexec echo x @retry 5 -> v\nreturn 1").expected.contains("0-3"));
     // bind em palavra reservada
     assert!(bad("lang: 1\neffects: [read:**]\nread x -> with\nreturn 1").fix_hint.contains("reservada"));
 }
@@ -295,7 +297,7 @@ fn neg_bareword_em_expr() {
 #[test]
 fn neg_interpolacao_composta() {
     // "$v" isolado ok; "a$v" composto = erro (slot é 1 valor)
-    let e = bad("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x -> v\nreturn \"a$v\"");
+    let e = bad("lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn \"a$v\"");
     assert!(e.fix_hint.contains("slot próprio"));
 }
 
@@ -308,7 +310,7 @@ fn neg_gramatica_por_verbo() {
     // parallel vazio
     assert!(bad("lang: 1\neffects: []\nparallel [] -> rs\nreturn 1").expected.contains("branch"));
     // parallel sem bind
-    assert!(bad("lang: 1\neffects: []\nparallel [\n  a: exec /bin/echo 1\n]\nreturn 1").expected.contains("bind obrigatório em parallel"));
+    assert!(bad("lang: 1\neffects: []\nparallel [\n  a: exec echo 1\n]\nreturn 1").expected.contains("bind obrigatório em parallel"));
     // assert com guard
     assert!(bad("lang: 1\neffects: []\nassert $x == 1 @retry 1\nreturn 1").fix_hint.contains("zero-efeito"));
     // exec sem slot
@@ -336,7 +338,7 @@ fn neg_analyze_grant_write_sem_grant() {
 #[test]
 fn neg_analyze_exec_var_sem_exec_any() {
     // grant faltante + var indefinida são 2 problemas reais (ambos listados)
-    let p = plan("lang: 1\neffects: [exec:/bin/echo*]\nexec $cmd build -> v\nreturn 1");
+    let p = plan("lang: 1\neffects: [exec:echo*]\nexec $cmd build -> v\nreturn 1");
     let g = p.errors.iter().find(|e| e.rule == "grant").expect("grant error");
     assert_eq!(g.fix_hint, "{\"exec\": \"*\"} added to effects");
     assert_eq!(g.blocked_effect, "exec:$cmd");
@@ -401,21 +403,21 @@ fn neg_analyze_read_var_sem_glob_duplo() {
 #[test]
 fn neg_analyze_map_lit_var_indefinida() {
     // {k: $indefinida} → rule var (percurso via AST dentro do MapLit)
-    let p = plan("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x -> v\nreturn {k: $indefinida}");
+    let p = plan("lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn {k: $indefinida}");
     assert_eq!(p.errors.len(), 1, "{:?}", p.errors);
     assert_eq!(p.errors[0].rule, "var");
     assert_eq!(p.errors[0].got, "$indefinida");
     // nested
-    let p = plan("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x -> v\nreturn {a: {b: $indef}}");
+    let p = plan("lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn {a: {b: $indef}}");
     assert!(p.errors.iter().any(|e| e.rule == "var" && e.got == "$indef"));
     // definida: limpo
-    let p = plan("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x -> v\nreturn {k: $v}");
+    let p = plan("lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn {k: $v}");
     clean(&p, "map lit var definida");
 }
 
 #[test]
 fn neg_parse_chave_duplicada_map() {
-    let e = bad("lang: 1\neffects: [exec:/bin/*]\nexec /bin/echo x -> v\nreturn {a: 1, a: 2}");
+    let e = bad("lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn {a: 1, a: 2}");
     assert_eq!(e.rule, "parse");
     assert!(e.fix_hint.contains("duplicada"));
 }
@@ -425,14 +427,120 @@ fn analyze_blocked_lista_do_passo_adiante() {
     // erro no passo 2 → blocked = efeitos 2..N
     let src = "\
 lang: 1
-effects: [exec:/bin/echo*, read:**]
-exec /bin/echo a
+effects: [exec:echo*, read:**]
+exec echo a
 read $p -> r
 assert $r == 1
 return 1";
     let p = plan(src);
     assert_eq!(p.errors.len(), 1);
     assert_eq!(p.errors[0].blocked_effect, "read:$p,assert");
+}
+
+// ===== hardening (sec-audit SEC-002/008 + §23.1 grants) =====
+
+#[test]
+fn neg_profundidade_map_65() {
+    // 70 maps aninhados → depth > 64 → rule parse, fix exato
+    let src = format!(
+        "lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn {}",
+        format!("{}{}{}", "{a: ".repeat(70), "1", "}".repeat(70))
+    );
+    let e = bad(&src);
+    assert_eq!(e.rule, "parse");
+    assert_eq!(e.fix_hint, "profundidade maxima 64");
+    // dentro do limite: parseia
+    let src = format!(
+        "lang: 1\neffects: [exec:echo*]\nexec echo x -> v\nreturn {}",
+        format!("{}{}{}", "{a: ".repeat(50), "1", "}".repeat(50))
+    );
+    assert!(parse(&src).is_ok());
+}
+
+#[test]
+fn neg_profundidade_parallel_65() {
+    // 70 parallels aninhados → depth > 64
+    let mut inner = "exec echo hi\n".to_string();
+    for _ in 0..70 {
+        inner = format!("parallel [\n  a: {inner}] -> rs\n");
+    }
+    let src = format!("lang: 1\neffects: [exec:echo*]\n{inner}return 1");
+    let e = bad(&src);
+    assert_eq!(e.rule, "parse");
+    assert_eq!(e.fix_hint, "profundidade maxima 64");
+}
+
+#[test]
+fn neg_linha_64kb() {
+    // linha > 64 KB → rule parse com a medida no got
+    let src = format!("lang: 1\neffects: [exec:echo*]\nexec echo {} -> v\nreturn 1", "x".repeat(70_000));
+    let e = bad(&src);
+    assert_eq!(e.rule, "parse");
+    assert_eq!(e.line, 3);
+    assert!(e.expected.contains("64 KB"));
+    assert!(e.got.contains("70015 chars"), "got={}", e.got);
+}
+
+#[test]
+fn neg_script_1mb() {
+    // script > 1 MB → rule parse com a medida (bytes) no got
+    let src = format!("lang: 1\n{}", format!("# {}\n", "c".repeat(62)).repeat(17_000));
+    let n = src.len();
+    assert!(n > 1_048_576);
+    let e = bad(&src);
+    assert_eq!(e.rule, "parse");
+    assert!(e.got.contains("bytes"), "got={}", e.got);
+    assert!(e.got.contains(&format!("{n}")));
+    // linhas curtas dentro do cap: o erro é do script, não da linha
+    assert!(!e.expected.contains("linha"));
+}
+
+#[test]
+fn neg_grant_glob_sujo() {
+    // SEC-003 (§23.1): grant glob com `..`/`.`/absoluto/`//` rejeitado na origem
+    let e = bad("lang: 1\neffects: [write:../esc/*]\nexec echo x -> v\nreturn 1");
+    assert_eq!(e.rule, "parse");
+    assert!(e.got.contains("write:../esc/*"));
+    assert!(e.fix_hint.contains(".."));
+    let e = bad("lang: 1\neffects: [read:/etc/*]\nexec echo x -> v\nreturn 1");
+    assert_eq!(e.rule, "parse");
+    let e = bad("lang: 1\neffects: [write:./x]\nexec echo x -> v\nreturn 1");
+    assert_eq!(e.rule, "parse");
+    let e = bad("lang: 1\neffects: [read:dist//x]\nexec echo x -> v\nreturn 1");
+    assert_eq!(e.rule, "parse");
+    // globs limpos continuam ok
+    assert!(parse("lang: 1\neffects: [read:src/**, write:dist/*]\nexec echo x -> v\nreturn 1").is_ok());
+}
+
+#[test]
+fn neg_path_sujo_em_stmt() {
+    // path sujo literal em read/write: chokepoint path_clean — analyze dá erro
+    // honesto (sem sugerir grant que jamais casaria)
+    let p = plan("lang: 1\neffects: [write:dist/**]\nwrite dist/../fora.txt = \"x\"\nreturn 1");
+    assert_eq!(p.errors.len(), 1);
+    assert_eq!(p.errors[0].rule, "grant");
+    assert!(p.errors[0].fix_hint.contains("relativo limpo"));
+    assert!(p.errors[0].blocked_effect.contains("write:dist/../fora.txt"));
+}
+
+#[test]
+fn neg_parallel_65_branches() {
+    // CONTRACTS §23.3: branches ≤ 64
+    let mut src = String::from("lang: 1\neffects: [exec:echo*]\nparallel [\n");
+    for i in 0..65 {
+        src.push_str(&format!("  b{i}: exec echo {i}\n"));
+    }
+    src.push_str("] -> rs\nreturn 1");
+    let e = bad(&src);
+    assert_eq!(e.rule, "parse");
+    assert!(e.got.contains("65 branches"), "got={}", e.got);
+    // 64 branches: ok
+    let mut src = String::from("lang: 1\neffects: [exec:echo*]\nparallel [\n");
+    for i in 0..64 {
+        src.push_str(&format!("  b{i}: exec echo {i}\n"));
+    }
+    src.push_str("] -> rs\nreturn 1");
+    assert!(parse(&src).is_ok());
 }
 
 // ===== gramáticas =====
@@ -455,7 +563,7 @@ fn erro_parse_formato_fixo() {
     // todo ErrJson de parse tem blocked_effect fixo e rule parse
     for src in [
         "lang: 1\neffects: []\nfetch x\nreturn 1",
-        "lang: 1\neffects: []\nexec /bin/echo \"ab\nreturn 1",
+        "lang: 1\neffects: []\nexec echo \"ab\nreturn 1",
         "lang: 1",
     ] {
         let e = bad(src);
@@ -471,10 +579,10 @@ fn comentario_e_linhas_em_branco() {
     let src = "\
 lang: 1
 # comentário entre header e corpo
-effects: [exec:/bin/echo*]
+effects: [exec:echo*]
 
 # corpo
-exec /bin/echo x -> v
+exec echo x -> v
 
 assert $v.code == 0
 return {ok: true}";

@@ -1,5 +1,5 @@
 lang: 1
-effects: [exec:/bin/echo*]
-exec /bin/echo a -> x
-exec /bin/echo b -> x
+effects: [exec:echo*]
+exec echo a -> x
+exec echo b -> x
 return 0

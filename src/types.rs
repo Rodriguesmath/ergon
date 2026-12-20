@@ -218,6 +218,8 @@ pub struct ErrJson {
 pub struct JournalRecord {
     pub seq: u64,
     pub step: usize,
+    /// "start" (fsync ANTES do efeito — WAL SPEC §7) | "end" (registro completo)
+    pub phase: String,
     pub verb: String,
     pub effect: String,
     pub args_hash: String,
@@ -245,47 +247,111 @@ pub struct RunResult {
 }
 
 // ===== Glob (SPEC §2: `*` um nível, `**` qualquer profundidade, sem curinga = literal) =====
+// Endurecimento (sec-audit SEC-003/005): paths sujos nunca casam (chokepoint de grants);
+// matching linear (sem backtracking exponencial).
+/// Paths v0: relativos, sem segmentos `.`/`..`, sem vazio (sem absoluto, sem `//`).
+pub fn path_clean(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && p.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// Match de grant `exec:prefix*` contra argv0 (§23.8): argv0 é nome de programa,
+/// NÃO path de grant — não passa por path_clean (absoluto é válido e recomendado).
+/// Padrões: literal exato ou `*` no fim (prefixo); algoritmo guloso linear.
+pub fn exec_match(pat: &str, argv0: &str) -> bool {
+    if !pat.contains('*') {
+        return pat == argv0;
+    }
+    // reusa o wildcard linear de segmento sobre a string inteira
+    fn seg_match(p: &str, s: &str) -> bool {
+        let (p, s) = (p.as_bytes(), s.as_bytes());
+        let (mut pi, mut si) = (0usize, 0usize);
+        let (mut star, mut mark) = (usize::MAX, 0usize);
+        while si < s.len() {
+            if pi < p.len() && p[pi] == b'*' {
+                star = pi;
+                mark = si;
+                pi += 1;
+            } else if pi < p.len() && p[pi] == s[si] {
+                pi += 1;
+                si += 1;
+            } else if star != usize::MAX {
+                mark += 1;
+                si = mark;
+                pi = star + 1;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    seg_match(pat, argv0)
+}
+
 pub fn glob_match(pat: &str, path: &str) -> bool {
+    if !path_clean(path) {
+        return false; // SEC-003: `dist/../x` nunca casa grant algum
+    }
     if !pat.contains('*') {
         return pat == path;
     }
     fn segs(s: &str) -> Vec<String> {
         s.split('/').map(|x| x.to_string()).collect()
     }
-    // dentro do segmento: '*' casa qualquer sequência SEM '/'
-    fn rec(p: &[u8], s: &[u8]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
-        }
-        if p[0] == b'*' {
-            for i in 0..=s.len() {
-                if rec(&p[1..], &s[i..]) {
-                    return true;
-                }
+    /// wildcard `*` dentro do segmento — algoritmo guloso linear (SEC-005)
+    fn seg_match(p: &str, s: &str) -> bool {
+        let (p, s) = (p.as_bytes(), s.as_bytes());
+        let (mut pi, mut si) = (0usize, 0usize);
+        let (mut star, mut mark) = (usize::MAX, 0usize);
+        while si < s.len() {
+            if pi < p.len() && p[pi] == b'*' {
+                star = pi;
+                mark = si;
+                pi += 1;
+            } else if pi < p.len() && p[pi] == s[si] {
+                pi += 1;
+                si += 1;
+            } else if star != usize::MAX {
+                mark += 1;
+                si = mark;
+                pi = star + 1;
+            } else {
+                return false;
             }
-            return false;
         }
-        if s.is_empty() {
-            return false;
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
         }
-        p[0] == s[0] && rec(&p[1..], &s[1..])
+        pi == p.len()
     }
+    /// `**` = wildcard no nível de segmento — mesmo algoritmo guloso
     fn walk(p: &[String], s: &[String]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
-        }
-        if p[0] == "**" {
-            for i in 0..=s.len() {
-                if walk(&p[1..], &s[i..]) {
-                    return true;
-                }
+        let (mut pi, mut si) = (0usize, 0usize);
+        let (mut star, mut mark) = (usize::MAX, 0usize);
+        while si < s.len() {
+            if pi < p.len() && p[pi] == "**" {
+                star = pi;
+                mark = si;
+                pi += 1;
+            } else if pi < p.len() && seg_match(&p[pi], &s[si]) {
+                pi += 1;
+                si += 1;
+            } else if star != usize::MAX {
+                mark += 1;
+                si = mark;
+                pi = star + 1;
+            } else {
+                return false;
             }
-            return false;
         }
-        if s.is_empty() {
-            return false;
+        while pi < p.len() && p[pi] == "**" {
+            pi += 1;
         }
-        rec(p[0].as_bytes(), s[0].as_bytes()) && walk(&p[1..], &s[1..])
+        pi == p.len()
     }
     walk(&segs(pat), &segs(path))
 }
@@ -305,10 +371,41 @@ mod tests {
     }
 
     #[test]
+    fn glob_endurecido_sec003() {
+        // paths sujos nunca casam — nenhum grant cobre escape
+        assert!(!glob_match("dist/**", "dist/../fora.txt"));
+        assert!(!glob_match("**", "/etc/passwd"));
+        assert!(!glob_match("**", "../../etc/shadow"));
+        assert!(!glob_match("**", "src/./x"));
+        assert!(!glob_match("**", ""));
+        assert!(!glob_match("**", "dist//x"));
+        assert!(glob_match("dist/**", "dist/a/b/c"));
+    }
+
+    #[test]
+    fn glob_linear_sem_redos_sec005() {
+        // padrão que era exponencial no backtracking: deve ser instantâneo
+        let pat = "*a*a*a*a*a*a*a*a*a*a*b";
+        let txt = "a".repeat(64);
+        assert!(!glob_match(pat, &txt)); // termina rápido = passa
+        let pat2 = "*".repeat(28) + "x";
+        assert!(!glob_match(&pat2, &"y".repeat(64)));
+    }
+
+    #[test]
     fn glob_prefixo_exec() {
         assert!(glob_match("cargo*", "cargo"));
         assert!(glob_match("cargo*", "cargo-build-x"));
         assert!(!glob_match("cargo*", "make"));
+    }
+
+
+    #[test]
+    fn exec_match_sem_path_clean() {
+        assert!(exec_match("/bin/echo*", "/bin/echo"));
+        assert!(exec_match("cargo*", "cargo"));
+        assert!(exec_match("echo", "echo"));
+        assert!(!exec_match("cargo*", "/bin/sh"));
     }
 
     #[test]

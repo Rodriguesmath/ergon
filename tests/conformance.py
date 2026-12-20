@@ -27,6 +27,7 @@ Modos:
                       harness não crasha com stub — espera-se exit 3 em todos)
   --filter REGEX      seleciona casos por id (ex.: 'f0[12]|n1[45]')
   --skip front|back   pula metade (front = negativos estáticos n01–n09; ver CASES.md)
+  --offline           pula casos offline_unsafe (rede-dependentes; ex.: n23 — CASES.md)
   --no-build          reusa target/release/ergon (ou $ERGON_BIN) sem cargo build
   --keep              preserva os tempdirs (imprime o caminho raiz)
   -v                  imprime stdout/stderr completos em caso de falha
@@ -60,7 +61,9 @@ BASE = f"http://127.0.0.1:{PORT}"
 PHASE_TIMEOUT = 60  # n12 real leva ~1s; margem larga p/ builds lentos no gate
 
 VOLATILE = {"run", "ms", "started", "ended", "started_ms", "ended_ms"}
-RUNID = re.compile(r"r-[0-9a-f]{6}")
+# run_id: 6 hex (pré-fix) ou 12 hex (CONTRACTS §23.7) — máscara cobre a transição
+RUNID = re.compile(r"r-[0-9a-f]{6}(?:[0-9a-f]{6})?")
+RUNID_VALID = re.compile(r"^r-[0-9a-f]{6}(?:[0-9a-f]{6})?$")
 
 # ---- registro de negativos (complementa CASES.md; ver notas lá) ----
 NEG_DEFAULT_ARGS = ["-y"]  # uniforme; exceção: n15 testa gate SEM -y
@@ -82,6 +85,22 @@ NEG_OVR = {
                        {"sub": "resume", "args": ["--from", "2", "-y"]}]},
     # read de não-JSON: passo anterior aplicado (SPEC §7: 1..N-1 permanecem)
     "n18": {"disk_content": {"bad.txt": "nao sou json"}},
+    # ---- endurecimento SECURITY (CONTRACTS §23) ----
+    # SEC-001/§23.4: argv vazio pós-expansão; passos 1-2 aplicados (cfg.json no disco)
+    "n19": {"disk_content": {"cfg.json": "{\"arr\": []}"}},
+    # SEC-003/§23.1: path sujo jamais casa — regra flexível grant|parse
+    "n20": {"rules": ["grant", "parse"],
+            "disk_absent": ["fora.txt", "dist/fora.txt"]},
+    # SEC-002/§23.3: cap de profundidade 64 (mapa de 65 níveis)
+    "n21": {},
+    # SEC-010/§23.6: URL com espaço — rejeitada antes da request
+    "n22": {},
+    # SEC-006/§23.5: bypass de loopback por prefixo — checagem de host ANTES de DNS;
+    # se impl resolver antes, caso é rede-dependente → --offline pula
+    "n23": {"offline_unsafe": True},
+    # SEC-009/§23.2: WAL — journal.jsonl com start (fsync pré-efeito) antes de end;
+    # efeito do write também verificado em disco
+    "n24": {"wal": True, "wal_steps": [1, 2], "disk_content": {"out/x.txt": "wal"}},
 }
 # front = rejeições estáticas (parser/analyze); demais = back (runtime/cli/gate)
 NEG_FRONT = {"n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09"}
@@ -338,10 +357,62 @@ def judge_pos(case, r, tmp):
     return ("PASS" if not problems else "FAIL"), problems
 
 
+def check_wal(tmp, act, wal_steps=None):
+    """WAL (CONTRACTS §23.2/SEC-009): em journal.jsonl, cada passo executado tem
+    registro phase:'start' (fsync ANTES do efeito) antes do phase:'end'; end sem
+    start prévio = violação. Com wal_steps, exige exatamente esses passos."""
+    problems = []
+    run_id = act.get("run")
+    if not isinstance(run_id, str) or not RUNID_VALID.match(run_id):
+        return [f"journal: run id inválido/ausente no stdout: {run_id!r}"]
+    jpath = os.path.join(tmp, ".ergon", "runs", run_id, "journal.jsonl")
+    if not os.path.isfile(jpath):
+        return [f"journal: {jpath} ausente"]
+    state = {}  # step -> [starts_em_aberto, pares_fechados]
+    with open(jpath, encoding="utf-8") as fh:
+        for i, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                problems.append(f"journal: linha {i} não é JSON")
+                continue
+            ph, st = rec.get("phase"), rec.get("step")
+            if ph not in ("start", "end"):
+                problems.append(f"journal: linha {i} phase inválida {ph!r}")
+                continue
+            if not isinstance(st, int):
+                problems.append(f"journal: linha {i} step não-int {st!r}")
+                continue
+            s = state.setdefault(st, [0, 0])
+            if ph == "start":
+                s[0] += 1
+            elif s[0] == 0:
+                problems.append(f"journal: end sem start prévio (passo {st}, linha {i})")
+            else:
+                s[0] -= 1
+                s[1] += 1
+    if not state:
+        problems.append("journal: nenhum registro válido")
+    for st in sorted(state):
+        pending, pairs = state[st]
+        if pending:
+            problems.append(f"journal: start sem end (passo {st})")
+        if pairs < 1:
+            problems.append(f"journal: passo {st} sem par start/end")
+    if wal_steps is not None and sorted(state) != sorted(wal_steps):
+        problems.append(f"journal: passos {sorted(state)} != esperados {sorted(wal_steps)}")
+    return problems
+
+
 def judge_neg(case, results, tmp):
     meta = case["meta"]
     ovr = NEG_OVR.get(case["id"], {})
     lines = ovr.get("lines", meta["lines"])
+    rules = ovr.get("rules", [meta["rule"]])  # §23.1: camada de rejeição flexível
+    wal = bool(ovr.get("wal"))
     problems = []
     for r in results:
         tag = r["sub"]
@@ -354,12 +425,15 @@ def judge_neg(case, results, tmp):
             continue
         if act.get("code") != meta["exit"]:
             problems.append(f"[{tag}] stdout.code={act.get('code')!r} != {meta['exit']}")
+        if wal:  # n24: checagem estrutural do journal (não há error em exit 0)
+            problems.extend(check_wal(tmp, act, ovr.get("wal_steps")))
+            continue
         err = act.get("error")
         if not isinstance(err, dict):
             problems.append(f"[{tag}] sem objeto error no stdout")
             continue
-        if err.get("rule") != meta["rule"]:
-            problems.append(f"[{tag}] error.rule={err.get('rule')!r} != {meta['rule']!r}")
+        if err.get("rule") not in rules:
+            problems.append(f"[{tag}] error.rule={err.get('rule')!r} fora de {rules}")
         if err.get("line") not in lines:
             problems.append(f"[{tag}] error.line={err.get('line')!r} fora de {lines}")
         for k, want in ovr.get("pins", {}).items():
@@ -411,6 +485,9 @@ def main(argv=None):
     ap.add_argument("--filter", default=None, help="regex sobre o id do caso")
     ap.add_argument("--skip", action="append", default=[],
                     help="pula metade: front|back (repetível ou vírgula)")
+    ap.add_argument("--offline", action="store_true",
+                    help="pula casos marcados offline_unsafe (ex.: n23 se a impl "
+                         "resolver DNS antes do bloqueio de host — CONTRACTS §23.5)")
     ap.add_argument("--no-build", action="store_true",
                     help="não roda cargo build --release (usa $ERGON_BIN ou o binário existente)")
     ap.add_argument("--keep", action="store_true", help="preserva tempdirs")
@@ -444,6 +521,11 @@ def main(argv=None):
         rx = re.compile(args.filter)
         cases = [c for c in cases if rx.search(c["id"])]
     cases = apply_skips(cases, skips)
+    if args.offline:
+        before = len(cases)
+        cases = [c for c in cases if not NEG_OVR.get(c["id"], {}).get("offline_unsafe")]
+        if len(cases) != before:
+            print(f"--offline: pulando {before - len(cases)} caso(s) offline_unsafe (ver CASES.md)")
     if not cases:
         print("nenhum caso selecionado")
         return 0

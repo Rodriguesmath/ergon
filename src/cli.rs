@@ -55,19 +55,50 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// run_id = "r-" + 6 hex de (epoch_ms xor pid) — CONTRACTS 19
+/// SEC-007 (§23.7): run_id = "r-" + 12 hex de RandomState (entropy do SO)
 fn gen_run_id() -> String {
-    let ms = now_ms();
-    let pid = std::process::id() as u64;
-    format!("r-{:06x}", (ms ^ pid) & 0xff_ffff)
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write(&now_ms().to_le_bytes());
+    h.write(&std::process::id().to_le_bytes());
+    format!("r-{:012x}", h.finish() & 0xffff_ffff_ffff)
+}
+
+/// SEC-007: run_id exclusivo — create_dir exclusivo, colisão regenera
+fn reserve_run_dir(state: &std::path::Path) -> Result<String, std::io::Error> {
+    let runs = state.join("runs");
+    std::fs::create_dir_all(&runs)?;
+    for _ in 0..16 {
+        let id = gen_run_id();
+        match std::fs::create_dir(runs.join(&id)) {
+            Ok(()) => return Ok(id),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "run_id colisões esgotadas"))
 }
 
 fn state_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(".ergon")
 }
 
+/// SEC-008 (§23.3): script ≤ 1 MB
+const CAP_SCRIPT: usize = 1024 * 1024;
+
 fn read_script(path: &str) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("leitura de {path}: {e}"))
+    let f = std::fs::File::open(path).map_err(|e| format!("leitura de {path}: {e}"))?;
+    let mut buf = String::new();
+    use std::io::Read as _;
+    let n = f
+        .take(CAP_SCRIPT as u64 + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("leitura de {path}: {e}"))?;
+    if n > CAP_SCRIPT {
+        return Err(format!("script > 1 MB ({n} bytes)"));
+    }
+    Ok(buf)
 }
 
 fn fail_json(code: i32, ej: &crate::types::ErrJson) -> String {
@@ -94,10 +125,12 @@ fn last_run_id() -> Option<String> {
     let p = state_dir().join("last_run.txt");
     let txt = std::fs::read_to_string(p).ok()?;
     let id = txt.trim().to_string();
-    if id.is_empty() {
-        return None;
+    // SEC-007: run_id do arquivo validado antes de qualquer join
+    if crate::journal::valid_run_id(&id) {
+        Some(id)
+    } else {
+        None
     }
-    Some(id)
 }
 
 fn save_last_run(id: &str) {
@@ -194,14 +227,23 @@ fn cli_run(rest: &[String]) -> i32 {
     if y || prompt_gates(&plan.gates) {
         y = true;
     }
+    // SEC-007: run_id 12-hex aleatório + run dir exclusivo
+    let run_id = match reserve_run_dir(&state_dir()) {
+        Ok(id) => id,
+        Err(e) => {
+            let ej = crate::verbs::err(0, "journal", "state dir gravável", e.to_string(), "all", "verifique .ergon/");
+            println!("{}", fail_json(3, &ej));
+            return 3;
+        }
+    };
     let opts = RunOpts {
         approve: y,
         from_step: None,
-        run_id: gen_run_id(),
+        run_id: run_id.clone(),
         state_dir: state_dir(),
     };
     let r = crate::runtime::run(&script, &plan, &opts);
-    save_last_run(&opts.run_id);
+    save_last_run(&run_id);
     println!("{}", r.out);
     r.code
 }
@@ -266,7 +308,18 @@ fn cli_resume(rest: &[String]) -> i32 {
         y = true;
     }
     // continua a run mais recente (journal da mesma run_id continua o seq — CONTRACTS 16)
-    let run_id = last_run_id().unwrap_or_else(gen_run_id);
+    // SEC-007: run_id de arquivo validado; sem last_run → reserva dir novo exclusivo
+    let run_id = match last_run_id() {
+        Some(id) if state_dir().join("runs").join(&id).exists() => id,
+        _ => match reserve_run_dir(&state_dir()) {
+            Ok(id) => id,
+            Err(e) => {
+                let ej = crate::verbs::err(0, "journal", "state dir gravável", e.to_string(), "all", "verifique .ergon/");
+                println!("{}", fail_json(3, &ej));
+                return 3;
+            }
+        },
+    };
     let opts = RunOpts {
         approve: y,
         from_step: Some(from),
@@ -285,6 +338,11 @@ fn cli_journal(rest: &[String]) -> i32 {
     };
     if id.starts_with('-') {
         return usage_exit3();
+    }
+    // SEC-007: run_id validado (^r-[0-9a-f]{12}$) antes de QUALQUER join
+    if !crate::journal::valid_run_id(id) {
+        eprintln!("run-id inválido: {id} (esperado r-<12 hex>)");
+        return 3;
     }
     let mut filter_verb: Option<String> = None;
     let mut from: usize = 0;
