@@ -101,6 +101,14 @@ NEG_OVR = {
     # SEC-009/§23.2: WAL — journal.jsonl com start (fsync pré-efeito) antes de end;
     # efeito do write também verificado em disco
     "n24": {"wal": True, "wal_steps": [1, 2], "disk_content": {"out/x.txt": "wal"}},
+    # ---- re-audit (delta §23.8/§23.9) ----
+    # n25: higiene de argv0 (exec_match): travessia jamais casa; steps 0;
+    # PoC: pwned.sh executável + cargo/ pré-criados — se rodar, pwned-proof.txt existe
+    "n25": {"steps": [0], "setup_dirs": ["cargo"],
+            "setup_exec": {"pwned.sh": "#!/bin/sh\necho pwned > pwned-proof.txt\n"},
+            "disk_absent": ["pwned-proof.txt"]},
+    # n26: ip_policy bloqueia v4-mapped ::ffff:169.254/16 — literal IPv6, sem DNS, nunca conecta
+    "n26": {},
 }
 # front = rejeições estáticas (parser/analyze); demais = back (runtime/cli/gate)
 NEG_FRONT = {"n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09"}
@@ -425,6 +433,9 @@ def judge_neg(case, results, tmp):
             continue
         if act.get("code") != meta["exit"]:
             problems.append(f"[{tag}] stdout.code={act.get('code')!r} != {meta['exit']}")
+        steps = ovr.get("steps")  # pino opcional de steps (ex.: n25 steps 0)
+        if steps is not None and act.get("steps") not in steps:
+            problems.append(f"[{tag}] stdout.steps={act.get('steps')!r} fora de {steps}")
         if wal:  # n24: checagem estrutural do journal (não há error em exit 0)
             problems.extend(check_wal(tmp, act, ovr.get("wal_steps")))
             continue
@@ -458,6 +469,15 @@ def run_case(case, root_tmp, smoke):
     os.makedirs(tmp, exist_ok=True)
     for d in case_mkdir(case):
         os.makedirs(os.path.join(tmp, d), exist_ok=True)
+    ovr = NEG_OVR.get(case["id"], {}) if case["kind"] == "neg" else {}
+    for d in ovr.get("setup_dirs", []):  # setup de PoC (ex.: n25 cargo/)
+        os.makedirs(os.path.join(tmp, d), exist_ok=True)
+    for name, content in ovr.get("setup_exec", {}).items():  # executável de PoC
+        p = os.path.join(tmp, name)
+        os.makedirs(os.path.dirname(p) or tmp, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(p, 0o755)
     efile_abs = os.path.abspath(case["efile"])
     try:
         results = [exec_phase(ph["sub"], efile_abs, ph["args"], tmp)

@@ -256,40 +256,32 @@ pub fn path_clean(p: &str) -> bool {
         && p.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
-/// Match de grant `exec:prefix*` contra argv0 (§23.8): argv0 é nome de programa,
-/// NÃO path de grant — não passa por path_clean (absoluto é válido e recomendado).
-/// Padrões: literal exato ou `*` no fim (prefixo); algoritmo guloso linear.
+/// Match de grant `exec:prefix*` contra argv0 (§23.1/§23.8): argv0 é nome de
+/// programa — NÃO passa por path_clean (absoluto válido e recomendado), MAS tem
+/// higiene própria (DELTA-1 do re-audit): sem `\0`, sem segmentos `.`/`..`,
+/// sem `//` interior; `*` do grant nunca cruza `/` (prefixo confinado).
 pub fn exec_match(pat: &str, argv0: &str) -> bool {
-    if !pat.contains('*') {
-        return pat == argv0;
+    if argv0.is_empty() || argv0.contains('\0') {
+        return false;
     }
-    // reusa o wildcard linear de segmento sobre a string inteira
-    fn seg_match(p: &str, s: &str) -> bool {
-        let (p, s) = (p.as_bytes(), s.as_bytes());
-        let (mut pi, mut si) = (0usize, 0usize);
-        let (mut star, mut mark) = (usize::MAX, 0usize);
-        while si < s.len() {
-            if pi < p.len() && p[pi] == b'*' {
-                star = pi;
-                mark = si;
-                pi += 1;
-            } else if pi < p.len() && p[pi] == s[si] {
-                pi += 1;
-                si += 1;
-            } else if star != usize::MAX {
-                mark += 1;
-                si = mark;
-                pi = star + 1;
-            } else {
-                return false;
+    // higiene de argv0: segmentos "."/".." proibidos; vazio só como raiz absoluta
+    let bad = argv0
+        .split('/')
+        .enumerate()
+        .any(|(i, s)| s == "." || s == ".." || (s.is_empty() && !(i == 0 && argv0.starts_with('/'))));
+    if bad {
+        return false;
+    }
+    match pat.strip_suffix('*') {
+        None => pat == argv0,
+        Some(pfx) => {
+            if pfx.contains('*') {
+                return false; // grant válida: 1 estrela, só no fim
             }
+            // estrela expande apenas dentro do último segmento
+            argv0.starts_with(pfx) && !argv0[pfx.len()..].contains('/')
         }
-        while pi < p.len() && p[pi] == b'*' {
-            pi += 1;
-        }
-        pi == p.len()
     }
-    seg_match(pat, argv0)
 }
 
 pub fn glob_match(pat: &str, path: &str) -> bool {
@@ -406,6 +398,19 @@ mod tests {
         assert!(exec_match("cargo*", "cargo"));
         assert!(exec_match("echo", "echo"));
         assert!(!exec_match("cargo*", "/bin/sh"));
+    }
+
+    #[test]
+    fn exec_match_delta1_estrela_nao_cruzam_barra() {
+        // PoC do re-audit: grant exec:cargo* executando cargo/../evil.sh
+        assert!(!exec_match("cargo*", "cargo/../evil.sh"));
+        assert!(!exec_match("cargo*", "cargo/"));
+        assert!(!exec_match("*", "/bin/sh"));
+        assert!(!exec_match("cargo*", ""));
+        assert!(!exec_match("cargo*", "cargo//x"));
+        assert!(exec_match("cargo*", "cargo-build"));
+        assert!(exec_match("/bin/echo*", "/bin/echo-x"));
+        assert!(!exec_match("/bin/echo*", "/bin/echo/../evil"));
     }
 
     #[test]

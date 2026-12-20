@@ -1255,7 +1255,9 @@ fn sec004_symlink_no_componente_final_bloqueado() {
     assert_eq!(r.code, 2, "{}", r.out);
     assert_eq!(jout(&r)["error"]["rule"], "write");
     assert_eq!(std::fs::read_to_string("alvo.txt").unwrap(), "conteudo\n");
-    // read via symlink idem
+    // read via symlink pós-DELTA-3: grants confinem o ALVO RESOLVIDO —
+    // alvo resolvido DENTRO do grant → permite (code 0, arquivo intacto);
+    // alvo resolvido FORA do cwd/grant → code 3 rule grant
     let s2 = script(
         vec![Grant::ReadGlob("**".into())],
         None,
@@ -1263,8 +1265,20 @@ fn sec004_symlink_no_componente_final_bloqueado() {
         var("v"),
     );
     let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, &rid("s004b")));
-    assert_eq!(r2.code, 2);
-    assert_eq!(jout(&r2)["error"]["rule"], "read");
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    assert_eq!(std::fs::read_to_string("alvo.txt").unwrap(), "conteudo\n");
+    std::fs::write("../fora-sec004.txt", "segredo\n").unwrap();
+    std::os::unix::fs::symlink("../fora-sec004.txt", "link2.txt").unwrap();
+    let s3 = script(
+        vec![Grant::ReadGlob("**".into())],
+        None,
+        vec![read_stmt(1, lit("link2.txt"), None, "v", vec![])],
+        var("v"),
+    );
+    let r3 = runtime::run(&s3, &plan(vec![]), &opts(&t.path("st"), true, &rid("s004c")));
+    assert_eq!(r3.code, 3, "{}", r3.out);
+    assert_eq!(jout(&r3)["error"]["rule"], "grant");
+    let _ = std::fs::remove_file("../fora-sec004.txt");
 }
 
 #[test]

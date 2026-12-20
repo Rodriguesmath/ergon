@@ -29,11 +29,13 @@ Tabela canônica consumida por `tests/conformance.py`: `id | arquivo | regra | l
 | n22 | n22-http-url-espaco.e | http | 3 | 2 |
 | n23 | n23-http-loopback-bypass.e | http | 3 | 3 |
 | n24 | n24-journal-wal.e | journal | 0 | 0 |
+| n25 | n25-exec-argv0-traversal.e | grant | 3 | 3 |
+| n26 | n26-http-v6-metadata.e | http | 3 | 3 |
 
 ## Cobertura por regra (SPEC §6 enum: parse|grant|conflict|rebind|var|gate|assert|exec|read|write|http|budget|journal)
 
 - `parse`: n01 (verbo inexistente — dialeto fechado), n02 (script sem `return`), n03 (bareword em posição de expr), n21 (mapa aninhado 65 níveis > cap 64 — CONTRACTS §23.3)
-- `grant`: n04 (exec sem grant), n05 (write fora do glob), n06 (http sem host no header), n20 (traversal `dist/../x` — path sujo jamais casa, chokepoint §23.1)
+- `grant`: n04 (exec sem grant), n05 (write fora do glob), n06 (http sem host no header), n20 (traversal `dist/../x` — path sujo jamais casa, chokepoint §23.1), n25 (argv0 `cargo/../pwned.sh` — higiene de exec_match §23.8, steps 0, nunca executa)
 - `conflict`: n07 (write paralelo irmão no mesmo path)
 - `rebind`: n08 (`-> x` duas vezes)
 - `var`: n09 (`$y` nunca declarada)
@@ -42,7 +44,7 @@ Tabela canônica consumida por `tests/conformance.py`: `id | arquivo | regra | l
 - `exec`: n11 (spawn impossível → exit 2), n19 (argv vazio pós-expansão de lista → exit 2, §23.4/SEC-001)
 - `read`: n18 (pipe `.a` sobre conteúdo não-JSON → exit 2)
 - `write`: n13 (âncora 0-match → exit 2, arquivo intacto)
-- `http`: n14 (conexão recusada → exit 2), n17 (plain-http remoto → exit 3 em runtime, sem rede), n22 (URL com espaço no path → exit 2 ANTES da request, §23.6/SEC-010), n23 (host `127.0.0.1.evil.com` não é loopback → exit 3, §23.5/SEC-006)
+- `http`: n14 (conexão recusada → exit 2), n17 (plain-http remoto → exit 3 em runtime, sem rede), n22 (URL com espaço no path → exit 2 ANTES da request, §23.6/SEC-010), n23 (host `127.0.0.1.evil.com` não é loopback → exit 3, §23.5/SEC-006), n26 (IPv6 v4-mapped `::ffff:169.254.169.254` → exit 3, NUNCA conecta — §23.9/re-audit)
 - `budget`: n12 (`@budget 1s` excedido → exit 2, SPEC §1)
 - `journal`: n24 (run ok → `journal.jsonl` tem registro `phase:"start"` com fsync ANTES do `phase:"end"` por efeito — WAL §23.2/SEC-009; linha 0 = verificação estrutural, exit 0 esperado)
 
@@ -68,3 +70,10 @@ Tabela canônica consumida por `tests/conformance.py`: `id | arquivo | regra | l
 6. **n24** (SEC-009/§23.2): script válido (exec + write, exit 0). O harness valida o WAL: em `.ergon/runs/<run_id>/journal.jsonl`, cada passo executado tem registro `phase:"start"` (fsync pré-efeito) ANTES do `phase:"end"`; `end` sem `start` prévio = FAIL. Linha 0 = checagem estrutural (não há erro); exit esperado 0.
 7. **run_id** (SEC-007/§23.7): 12 hex pós-fix (`r-[0-9a-f]{12}`); o harness mascara 6 OU 12 hex (transição) e o validador do WAL aceita ambos.
 8. **argv0 relativo pós-§23.1**: `path_clean` é chokepoint de `glob_match` → argv0 ABSOLUTO (`/bin/echo`) nunca casa grant algum (CONTRACTS #3 "prefixo sem /"). Fixtures usam argv0 relativo resolvido via PATH (`echo`, `true`, `false`, `sh`, `cat`, `sleep`) com grants sem barra (`exec:echo*`); hermeticidade preservada pelo PATH padrão do harness (stdio/coreutils).
+
+## Notas do re-audit (delta §23.8/§23.9 — casos n25–n26)
+
+1. **n25** (re-audit fix 1 / §23.8): grant `exec:cargo*` + `exec cargo/../pwned.sh`. A higiene de `types::exec_match` proíbe segmentos `.`/`..`, `\0` e `//` em argv0, e a estrela fica confinada ao último segmento → argv0 de travessia NUNCA casa o prefixo → exit 3 rule `grant`, **steps 0** (rejeição estática no analyze; nada executa). PoC hermético: o harness PRÉ-CRIA `pwned.sh` executável (`#!/bin/sh; echo pwned > pwned-proof.txt`) e o diretório `cargo/` no tempdir — se o escape jamais rodar, `pwned-proof.txt` não pode existir (check de disco). O arquivo executável presente prova que o bloqueio é do grant, não de ENOENT.
+2. **n26** (re-audit fix 2 / §23.9): `ip_policy` bloqueia IPv6 v4-mapped (`::ffff:169.254.0.0/16` — cloud metadata), `fe80::/10` (link-local) e `::` (unspecified). Caso: grant `http:::ffff:169.254.169.254` + `http GET "https://[::ffff:169.254.169.254]/x"`. O host literal IPv6 NÃO gera DNS (resolução é a literal) e a política fecha ANTES do connect → exit 3 rule `http`, nunca conecta.
+   - Formas aceitas pelo dialeto (probeadas no binário real): URL v6 exige **colchetes E aspas** — colchetes porque `split_host_port` só separa porta de host v6 em `[...]:port`; aspas porque `[`/`]` são caracteres sintáticos de slot (SPEC §2, uma regra de quoting). O grant aceita `:` no host (`host ::= [A-Za-z0-9.:-]+`, parser.rs:57) → `http:::ffff:169.254.169.254` casa `host_of` exatamente (sem colchetes). **Porta que fecha: `ip_policy` no IP resolvido (runtime, exit 3 rule http)** — não é erro de parse; o literal IPv6 É aceito pelo parser.
+   - Hermético: sem rede (literal, sem DNS); se uma implementação futura resolver DNS antes da política, o literal continua sendo IP → política fecha antes do connect.

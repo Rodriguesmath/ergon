@@ -469,7 +469,12 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
             }
             // WAL: start fsync ANTES do fs::read
             wal_start(jr, step, "read", &effect, &args, attempt, started, line, ctx.blocked)?;
-            match verbs::read(line, &p, pipe.as_ref()) {
+            let rglobs: Vec<String> = ctx
+                .grants
+                .iter()
+                .filter_map(|g| if let crate::types::Grant::ReadGlob(gg) = g { Some(gg.clone()) } else { None })
+                .collect();
+            match verbs::read(line, &p, pipe.as_ref(), &rglobs) {
                 Ok(v) => {
                     let mut rec = rec_ok(step, "read", effect, args, v.clone(), vec![], started);
                     rec.attempt = attempt;
@@ -533,7 +538,12 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
             }))]);
             // WAL: start fsync ANTES do fs::write (valores já resolvidos)
             wal_start(jr, step, "write", &effect, &args, attempt, started, line, ctx.blocked)?;
-            match verbs::write(line, &p, &wv) {
+            let wglobs: Vec<String> = ctx
+                .grants
+                .iter()
+                .filter_map(|g| if let crate::types::Grant::WriteGlob(gg) = g { Some(gg.clone()) } else { None })
+                .collect();
+            match verbs::write(line, &p, &wv, &wglobs) {
                 Ok(v) => {
                     let mut rec = rec_ok(step, "write", effect, args, v.clone(), vec![], started);
                     rec.attempt = attempt;

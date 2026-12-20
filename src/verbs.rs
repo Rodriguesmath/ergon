@@ -216,9 +216,31 @@ fn open_write_nofollow(path: &str, create: bool, create_new: bool, truncate: boo
 }
 
 // ===== read (CONTRACTS 12) =====
-pub fn read(line: usize, path: &str, pipe: Option<&Pipe>) -> Result<Value, VFail> {
+/// DELTA-3: path canônico relativo ao cwd (resolve symlinks de TODOS os componentes).
+/// current_dir() POR CHAMADA (sem cache): processos podem chdir entre verbos.
+fn canon_rel(canon: &std::path::Path) -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    match canon.strip_prefix(&cwd) {
+        Ok(rel) => rel.to_string_lossy().into_owned(),
+        Err(_) => canon.to_string_lossy().into_owned(), // fora do cwd → nunca casa grant relativo
+    }
+}
+
+/// DELTA-3: grant re-verificado no path RESOLVIDO antes de abrir (symlink de qualquer nível)
+fn canon_grant_ok(line: usize, verb: &str, path: &str, canon: &std::path::Path, grants: &[String], effect: &str) -> Result<String, VFail> {
+    let rel = canon_rel(canon);
+    if !grants.iter().any(|g| crate::types::glob_match(g, &rel)) {
+        return Err(vfail(3, err(line, "grant", format!("{verb}:{path} dentro do grant"), format!("path resolvido: {rel} (symlink?)"), effect, "declare o path real em effects ou remova o symlink")));
+    }
+    Ok(canon.to_string_lossy().into_owned())
+}
+
+pub fn read(line: usize, path: &str, pipe: Option<&Pipe>, grants: &[String]) -> Result<Value, VFail> {
     let effect = format!("read:{path}");
-    let f = open_read_nofollow(path)
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| vfail(2, err(line, "read", path, e.to_string(), &effect, "confira o caminho do arquivo")))?;
+    let cpath = canon_grant_ok(line, "read", path, &canon, grants, &effect)?;
+    let f = open_read_nofollow(&cpath)
         .map_err(|e| vfail(2, err(line, "read", path, e.to_string(), &effect, "confira o caminho do arquivo")))?;
     // SEC-008: read ≤ 8 MB
     let mut buf = Vec::new();
@@ -294,7 +316,7 @@ pub enum WVal {
     Replace { anchor: String, with: String },
 }
 
-pub fn write(line: usize, path: &str, op: &WVal) -> Result<Value, VFail> {
+pub fn write(line: usize, path: &str, op: &WVal, grants: &[String]) -> Result<Value, VFail> {
     let effect = format!("write:{path}");
     // parent dirs: agente escreve dist/VERSION sem cerimônia (mkdir -p semântico)
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -304,6 +326,15 @@ pub fn write(line: usize, path: &str, op: &WVal) -> Result<Value, VFail> {
             }
         }
     }
+    // DELTA-3: resolve parent (symlink de qualquer nível) + filename; grant no path real
+    let cpath = {
+        let p = std::path::Path::new(path);
+        let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let canon = std::fs::canonicalize(parent)
+            .map_err(|e| vfail(2, err(line, "write", path, e.to_string(), &effect, "confira caminho/permissão")))?;
+        canon_grant_ok(line, "write", path, &canon.join(p.file_name().unwrap_or_default()), grants, &effect)?
+    };
+    let path = cpath.as_str(); // abre sempre pelo path resolvido
     let (bytes, mode) = match op {
         WVal::Set(c) => {
             let existia = std::path::Path::new(path).exists();
@@ -558,7 +589,24 @@ fn ip_policy(line: usize, ip: std::net::IpAddr, https: bool, host: &str, effect:
                 (false, "")
             }
         }
-        std::net::IpAddr::V6(_) => (false, ""),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let o = v4.octets();
+                if o[0] == 169 && o[1] == 254 {
+                    (true, "::ffff:169.254.0.0/16 (metadata v4-mapped) bloqueado")
+                } else if o[0] == 0 {
+                    (true, "::ffff:0.0.0.0/8 bloqueado")
+                } else {
+                    (false, "")
+                }
+            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                (true, "fe80::/10 (link-local IPv6) bloqueado")
+            } else if v6.is_unspecified() {
+                (true, ":: (unspecified) bloqueado")
+            } else {
+                (false, "")
+            }
+        }
     };
     if block {
         return Err(vfail(3, err(line, "http", "IP destino permitido", format!("{host} → {ip}: {why}"), effect, "use um host público/granted")));
