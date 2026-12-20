@@ -117,6 +117,7 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
     // poll try_wait 10ms; kill no deadline
     let deadline = budget_ms.map(|b| t0 + Duration::from_millis(b));
     let code: i32;
+    let mut nap_us = 100u64; // backoff 100µs→10ms: exec curto não paga 10ms fixos
     loop {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -136,7 +137,10 @@ pub fn exec(line: usize, argv: &[Value], budget_ms: Option<u64>, spill_base: &st
                 code = st.code().unwrap_or(-1);
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_micros(nap_us));
+                nap_us = (nap_us * 2).min(10_000);
+            }
             Err(e) => {
                 return Err(vfail(2, err(line, "exec", "processo monitorado", e.to_string(), &effect, "reaplique com @retry")))
             }

@@ -305,7 +305,7 @@ def stop_server(proc):
 def exec_phase(sub, efile_abs, extra, cwd):
     cmd = [BIN, sub, efile_abs] + list(extra)
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                            encoding="utf-8", errors="replace", timeout=PHASE_TIMEOUT)
         return {"sub": sub, "rc": p.returncode, "out": p.stdout, "err": p.stderr, "cmd": cmd}
     except subprocess.TimeoutExpired:

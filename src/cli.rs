@@ -107,7 +107,9 @@ fn fail_json(code: i32, ej: &crate::types::ErrJson) -> String {
 
 /// gate interativo: com gates no plano e sem -y, pergunta no stdin (y aprova)
 fn prompt_gates(gates: &[String]) -> bool {
-    if gates.is_empty() {
+    use std::io::IsTerminal as _;
+    // sem TTY (agente/pipe/CI) nunca bloquear: gate nega, exige -y
+    if gates.is_empty() || !std::io::stdin().is_terminal() {
         return false;
     }
     eprintln!("plano exige aprovação: {}", gates.join(", "));
