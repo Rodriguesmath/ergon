@@ -1,0 +1,21 @@
+{
+  "exit": 0,
+  "stdout": {
+    "code": 0,
+    "steps": 3,
+    "run": "r-XXXX",
+    "return": {"spill": ".ergon/runs/r-XXXX/"},
+    "spill": [".ergon/runs/r-XXXX/"]
+  },
+  "harness": {
+    "args": [],
+    "tags": ["back"],
+    "ignore": ["spill"],
+    "partial": {"return.spill": ".ergon/runs/r-XXXX/"},
+    "mkdir": [],
+    "disk": {
+      "big.txt": {"len": 3000}
+    },
+    "spill": {"select": "return.spill", "len_min": 3000}
+  }
+}

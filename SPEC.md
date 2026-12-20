@@ -256,9 +256,9 @@ read build.log -> log
 assert not $log contains "error:"
 return {clean: true}
 
-# 9. inspeção read-only (effects vazio = zero side-effect possível)
+# 9. inspeção read-only (read declarado; zero efeitos de escrita)
 lang: 1
-effects: []
+effects: [read:package.json]
 read package.json | .dependencies -> deps
 assert $deps contains "zincos"
 return $deps

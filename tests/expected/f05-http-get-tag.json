@@ -1,0 +1,20 @@
+{
+  "exit": 0,
+  "stdout": {
+    "code": 0,
+    "steps": 2,
+    "run": "r-XXXX",
+    "return": "v1.2.3",
+    "spill": []
+  },
+  "harness": {
+    "args": ["-y"],
+    "tags": ["back"],
+    "ignore": [],
+    "partial": {},
+    "mkdir": ["dist"],
+    "disk": {
+      "dist/TAG": "v1.2.3"
+    }
+  }
+}

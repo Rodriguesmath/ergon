@@ -1,0 +1,1124 @@
+//! BACK: testes de integração — ASTs construídas à mão (crate::types), tempdir manual.
+//! Cobertura: verbos, guards, retry, budget, gate, parallel, journal/checkpoint, spill,
+//! resume --from, CLI. Hermes: só /bin/echo, /bin/true, /bin/false, /bin/sh, /bin/cat.
+
+use ergon::types::*;
+use ergon::{cli_main, runtime, RunOpts};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+// ===== helpers =====
+fn lit(s: &str) -> Expr {
+    Expr::Literal(Value::Str(s.to_string()))
+}
+fn litn(n: f64) -> Expr {
+    Expr::Literal(Value::Num(n))
+}
+fn var(name: &str) -> Expr {
+    Expr::Var { name: name.to_string(), path: vec![] }
+}
+fn varp(name: &str, path: Vec<PathSeg>) -> Expr {
+    Expr::Var { name: name.to_string(), path }
+}
+fn key(k: &str) -> PathSeg {
+    PathSeg::Key(k.to_string())
+}
+fn idx(n: usize) -> PathSeg {
+    PathSeg::Index(n)
+}
+
+fn exec_stmt(line: usize, argv: Vec<Expr>, bind: Option<&str>, guards: Vec<Guard>) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Exec { argv, guards, bind: bind.map(|s| s.to_string()) },
+    }
+}
+fn read_stmt(line: usize, path: Expr, pipe: Option<Pipe>, bind: &str, guards: Vec<Guard>) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Read { path, pipe, guards, bind: Some(bind.to_string()) },
+    }
+}
+fn write_set(line: usize, path: Expr, val: Expr, bind: Option<&str>) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Write { path, op: WriteOp::Set(val), guards: vec![], bind: bind.map(|s| s.to_string()) },
+    }
+}
+fn write_append(line: usize, path: Expr, val: Expr) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Write { path, op: WriteOp::Append(val), guards: vec![], bind: None },
+    }
+}
+fn write_replace(line: usize, path: Expr, anchor: Expr, with: Expr) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Write { path, op: WriteOp::Replace { anchor, with }, guards: vec![], bind: None },
+    }
+}
+fn http_stmt(line: usize, method: Method, url: Expr, body: Option<Expr>, pipe: Option<Pipe>, bind: &str, guards: Vec<Guard>) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Http { method, url, body, pipe, guards, bind: Some(bind.to_string()) },
+    }
+}
+fn assert_stmt(line: usize, negate: bool, lhs: Expr, op: CmpOp, rhs: Expr) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Assert { negate, lhs, op, rhs },
+    }
+}
+fn par_stmt(line: usize, branches: Vec<(&str, Stmt)>, bind: &str) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Parallel {
+            branches: branches
+                .into_iter()
+                .map(|(n, s)| Branch { name: n.to_string(), stmt: Box::new(s) })
+                .collect(),
+            bind: Some(bind.to_string()),
+        },
+    }
+}
+
+fn script(grants: Vec<Grant>, budget: Option<u64>, stmts: Vec<Stmt>, ret: Expr) -> Script {
+    let mut line = 1;
+    let _ = &mut line;
+    Script { lang: 1, grants, budget_ms: budget, stmts, ret }
+}
+fn plan(gates: Vec<String>) -> Plan {
+    Plan { lang: 1, steps: vec![], conflicts: vec![], errors: vec![], gates }
+}
+fn opts(state: &Path, approve: bool, run_id: &str) -> RunOpts {
+    RunOpts { approve, from_step: None, run_id: run_id.to_string(), state_dir: state.to_path_buf() }
+}
+fn jout(r: &RunResult) -> serde_json::Value {
+    serde_json::from_str(&r.out).unwrap_or_else(|e| panic!("stdout não é JSON: {e}: {}", r.out))
+}
+fn mapv(pairs: Vec<(&str, Value)>) -> Value {
+    let mut m = BTreeMap::new();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    Value::Map(m)
+}
+
+/// tempdir manual (sem crate nova) com cleanup no Drop
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new(tag: &str) -> Tmp {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!("ergon-back-{}-{n}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap_or_else(|e| panic!("tmpdir: {e}"));
+        Tmp(p)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn journal_records(state: &Path, run_id: &str) -> Vec<serde_json::Value> {
+    let p = state.join("runs").join(run_id).join("journal.jsonl");
+    let txt = std::fs::read_to_string(p).unwrap_or_default();
+    txt.lines()
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// mini-servidor HTTP loopback (std-only) — uma conexao por chamada
+fn serve_once<F>(handler: F) -> u16
+where
+    F: FnOnce(std::net::TcpStream) + Send + 'static,
+{
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = l.local_addr().expect("local addr").port();
+    std::thread::spawn(move || {
+        if let Ok((s, _)) = l.accept() {
+            handler(s);
+        }
+    });
+    port
+}
+
+/// le request HTTP completo (headers + Content-Length body) — sem deadlock
+fn read_request(s: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    for _ in 0..200 {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let txt = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(h) = txt.find("\r\n\r\n") {
+                    let cl = txt
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().ok()))
+                        .flatten()
+                        .unwrap_or(0);
+                    if buf.len() >= h + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn http_resp(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+// ===== exec =====
+
+#[test]
+fn exec_ok_journal_e_checkpoint() {
+    let t = Tmp::new("exec-ok");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![
+            exec_stmt(1, vec![lit("/bin/echo"), lit("hi")], Some("r"), vec![]),
+            assert_stmt(2, false, varp("r", vec![key("code")]), CmpOp::Eq, litn(0.0)),
+        ],
+        varp("r", vec![key("out")]),
+    );
+    let o = opts(&t.path("st"), true, "r-a1b2c3");
+    let r = runtime::run(&s, &plan(vec![]), &o);
+    let j = jout(&r);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(j["code"], 0);
+    assert_eq!(j["steps"], 2);
+    assert_eq!(j["run"], "r-a1b2c3");
+    assert_eq!(j["return"], "hi\n");
+    // journal: 2 records (exec + assert), fsync'd (arquivo existe com conteudo)
+    let recs = journal_records(&t.path("st"), "r-a1b2c3");
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0]["verb"], "exec");
+    assert_eq!(recs[0]["effect"], "exec:/bin/echo");
+    assert!(recs[0]["args_hash"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(recs[0]["args_hash"].as_str().unwrap().len(), 71);
+    assert_eq!(recs[1]["verb"], "assert");
+    // checkpoint {step, seq, idents, spill}
+    let cp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(t.path("st/runs/r-a1b2c3/checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cp["step"], 2);
+    assert!(cp["idents"]["r"].is_object());
+}
+
+#[test]
+fn exec_code_diferente_nao_aborta() {
+    let t = Tmp::new("exec-nz");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/false".into())],
+        None,
+        vec![
+            exec_stmt(1, vec![lit("/bin/false")], Some("r"), vec![]),
+            assert_stmt(2, false, varp("r", vec![key("code")]), CmpOp::Eq, litn(1.0)),
+        ],
+        varp("r", vec![key("code")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-nz01"));
+    let j = jout(&r);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(j["return"], 1.0);
+}
+
+#[test]
+fn exec_trunca_15_linhas_e_spilla() {
+    let t = Tmp::new("exec-trunc");
+    let loop30 = "i=0; while [ $i -lt 30 ]; do echo linha$i; i=$((i+1)); done";
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/sh".into())],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/sh"), lit("-c"), lit(loop30)], Some("r"), vec![])],
+        varp("r", vec![key("out")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-tr01"));
+    let j = jout(&r);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let out = j["return"].as_str().unwrap();
+    assert_eq!(out.lines().count(), 15);
+    assert!(out.starts_with("linha0"));
+    // spill: arquivo com 30 linhas + referencia no micro-schema e no journal
+    let spills = j["spill"].as_array().unwrap();
+    assert_eq!(spills.len(), 1);
+    let sp = spills[0].as_str().unwrap();
+    assert!(sp.ends_with("step1.out"), "spill path: {sp}");
+    let full = std::fs::read_to_string(sp).unwrap();
+    assert_eq!(full.lines().count(), 30);
+    let recs = journal_records(&t.path("st"), "r-tr01");
+    assert_eq!(recs[0]["spill"], sp);
+}
+
+#[test]
+fn exec_argv_string_number_lista() {
+    let t = Tmp::new("exec-argv");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![
+            exec_stmt(
+                1,
+                vec![lit("/bin/echo"), Expr::Literal(Value::List(vec![lit_str("a"), Value::Num(7.0)])), litn(42.0)],
+                Some("r"),
+                vec![],
+            ),
+            assert_stmt(2, false, varp("r", vec![key("code")]), CmpOp::Eq, litn(0.0)),
+        ],
+        varp("r", vec![key("out")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ar01"));
+    let j = jout(&r);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(j["return"], "a 7 42\n");
+}
+fn lit_str(s: &str) -> Value {
+    Value::Str(s.to_string())
+}
+
+#[test]
+fn exec_estrutura_em_argv_e_erro_fix_hint() {
+    let t = Tmp::new("exec-map-argv");
+    let s = script(
+        vec![Grant::ExecAny],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/echo"), Expr::Literal(Value::Bool(true))], None, vec![])],
+        lit("ok"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ar02"));
+    assert_eq!(r.code, 2);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "exec");
+    assert!(j["error"]["fix_hint"].as_str().unwrap().contains("| .path"));
+}
+
+#[test]
+fn exec_argv0_inexistente_code2() {
+    let t = Tmp::new("exec-missing");
+    let s = script(
+        vec![Grant::ExecAny],
+        None,
+        vec![exec_stmt(1, vec![lit("/nao/existe/bin")], Some("r"), vec![])],
+        lit("ok"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ms01"));
+    assert_eq!(r.code, 2);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "exec");
+    assert_eq!(j["steps"], 1);
+}
+
+#[test]
+fn exec_sem_grant_code3() {
+    let t = Tmp::new("exec-grant");
+    let s = script(
+        vec![Grant::ExecPrefix("cargo".into())],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/echo")], Some("r"), vec![])],
+        lit("ok"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-gr01"));
+    assert_eq!(r.code, 3);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "grant");
+}
+
+#[test]
+fn exec_budget_kill_no_deadline() {
+    let t = Tmp::new("exec-budget");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/sh".into())],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/sh"), lit("-c"), lit("sleep 1")], Some("r"), vec![Guard::BudgetMs(150)])],
+        lit("ok"),
+    );
+    let t0 = std::time::Instant::now();
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-bd01"));
+    assert_eq!(r.code, 2);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "budget");
+    assert!(t0.elapsed().as_millis() < 900, "deveria matar no deadline ~150ms");
+}
+
+#[test]
+fn budget_global_do_header() {
+    let t = Tmp::new("budget-global");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/sh".into())],
+        Some(120),
+        vec![exec_stmt(1, vec![lit("/bin/sh"), lit("-c"), lit("sleep 2")], Some("r"), vec![])],
+        lit("ok"),
+    );
+    let t0 = std::time::Instant::now();
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-bd02"));
+    assert_eq!(r.code, 2);
+    assert_eq!(jout(&r)["error"]["rule"], "budget");
+    assert!(t0.elapsed().as_millis() < 1000);
+}
+
+#[test]
+fn retry_so_em_falha_de_verbo_com_backoff() {
+    let t = Tmp::new("retry");
+    // (a) falha de verbo (IO) com @retry 2 → 3 tentativas, backoff 250+500ms
+    let missing = t.path("quem-sabe-dia-11.txt");
+    let ms = missing.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::ReadGlob("**".into())],
+        None,
+        vec![read_stmt(1, lit(&ms), None, "r", vec![Guard::Retry(2)])],
+        var("r"),
+    );
+    let t0 = std::time::Instant::now();
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-rt01"));
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert_eq!(jout(&r)["error"]["rule"], "read");
+    assert!(t0.elapsed().as_millis() >= 700, "backoff 250+500ms obrigatório: {:?}", t0.elapsed());
+    let recs = journal_records(&t.path("st"), "r-rt01");
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[0]["attempt"], 1);
+    assert_eq!(recs[1]["attempt"], 2);
+    assert_eq!(recs[2]["attempt"], 3);
+    assert_eq!(recs[2]["result"]["ok"], false);
+    // (b) exit code != 0 NÃO é falha de verbo: sem retry, valor carrega o code
+    let f = t.path("count.txt").to_string_lossy().to_string();
+    let sh = format!("n=$(cat {f} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {f}; exit 1");
+    let s2 = script(
+        vec![Grant::ExecPrefix("/bin/sh".into())],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/sh"), lit("-c"), lit(&sh)], Some("r"), vec![Guard::Retry(3)])],
+        varp("r", vec![key("code")]),
+    );
+    let t0 = std::time::Instant::now();
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, "r-rt02"));
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    assert_eq!(jout(&r2)["return"], 1.0);
+    assert!(t0.elapsed().as_millis() < 400, "sem retry quando o verbo tem sucesso");
+    let recs2 = journal_records(&t.path("st"), "r-rt02");
+    assert_eq!(recs2.len(), 1, "1 tentativa apenas");
+    // (c) sucesso na 1ª com @retry 3: 1 tentativa
+    let s3 = script(
+        vec![Grant::ReadGlob("**".into())],
+        None,
+        vec![read_stmt(1, lit(&f), None, "r", vec![Guard::Retry(3)])],
+        var("r"),
+    );
+    let r3 = runtime::run(&s3, &plan(vec![]), &opts(&t.path("st"), true, "r-rt03"));
+    assert_eq!(r3.code, 0, "{}", r3.out);
+    assert_eq!(journal_records(&t.path("st"), "r-rt03").len(), 1);
+}
+
+// ===== read =====
+
+#[test]
+fn read_utf8_pipe_json_e_length() {
+    let t = Tmp::new("read-pipe");
+    let jtxt = r#"{"a": [10, 20], "b": "x"}"#;
+    std::fs::write(t.path("j.json"), jtxt).unwrap();
+    let s = script(
+        vec![Grant::ReadGlob("**".into())],
+        None,
+        vec![
+            read_stmt(
+                1,
+                lit(&t.path("j.json").to_string_lossy()),
+                Some(Pipe::Path(vec![key("a"), idx(1)])),
+                "v",
+                vec![],
+            ),
+            assert_stmt(2, false, var("v"), CmpOp::Eq, litn(20.0)),
+            // read | length sobre string = chars do conteudo (SPEC: pipe sobre string)
+            read_stmt(3, lit(&t.path("j.json").to_string_lossy()), Some(Pipe::Length), "n", vec![]),
+            assert_stmt(4, false, var("n"), CmpOp::Eq, litn(jtxt.chars().count() as f64)),
+        ],
+        var("v"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-rp01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], 20.0);
+}
+
+#[test]
+fn read_pipe_sobre_texto_nao_json_code2() {
+    let t = Tmp::new("read-nojson");
+    std::fs::write(t.path("x.txt"), "texto puro sem json").unwrap();
+    let s = script(
+        vec![Grant::ReadGlob("**".into())],
+        None,
+        vec![read_stmt(1, lit(&t.path("x.txt").to_string_lossy()), Some(Pipe::Path(vec![key("a")])), "v", vec![])],
+        var("v"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-rp02"));
+    assert_eq!(r.code, 2);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "read");
+    assert!(j["error"]["fix_hint"].as_str().unwrap().contains("conteúdo não é JSON"));
+}
+
+#[test]
+fn read_binario_fora_do_v0() {
+    let t = Tmp::new("read-bin");
+    std::fs::write(t.path("b.bin"), [0xffu8, 0xfe, 0x00, 0x81]).unwrap();
+    let s = script(
+        vec![Grant::ReadGlob("**".into())],
+        None,
+        vec![read_stmt(1, lit(&t.path("b.bin").to_string_lossy()), None, "v", vec![])],
+        var("v"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-rb01"));
+    assert_eq!(r.code, 2);
+    assert_eq!(jout(&r)["error"]["rule"], "read");
+}
+
+#[test]
+fn read_sem_grant_code3() {
+    let t = Tmp::new("read-grant");
+    std::fs::write(t.path("x.txt"), "abc").unwrap();
+    let s = script(
+        vec![Grant::ReadGlob("src/*".into())],
+        None,
+        vec![read_stmt(1, lit(&t.path("x.txt").to_string_lossy()), None, "v", vec![])],
+        var("v"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-rg01"));
+    assert_eq!(r.code, 3);
+    assert_eq!(jout(&r)["error"]["rule"], "grant");
+}
+
+// ===== write =====
+
+#[test]
+fn write_set_append_e_replace() {
+    let t = Tmp::new("write-ops");
+    let f = t.path("out/VERSION");
+    let fs = f.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::WriteGlob("**".into())],
+        None,
+        vec![
+            write_set(1, lit(&fs), lit("1.2.3"), Some("w1")),
+            write_set(2, lit(&fs), lit("2.0.0"), Some("w2")),
+            write_append(3, lit(&fs), lit("-rc1")),
+            write_replace(4, lit(&fs), lit("2.0.0-rc1"), lit("3.0.0")),
+        ],
+        lit("done"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-wr01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    let txt = std::fs::read_to_string(&f).unwrap();
+    assert_eq!(txt, "3.0.0");
+    let recs = journal_records(&t.path("st"), "r-wr01");
+    assert_eq!(recs[0]["result"]["mode"], "create");
+    assert_eq!(recs[1]["result"]["mode"], "replace");
+    assert_eq!(recs[2]["result"]["mode"], "append");
+    assert_eq!(recs[3]["result"]["mode"], "edit");
+    assert_eq!(recs[3]["result"]["bytes"], 5.0);
+}
+
+#[test]
+fn write_ancora_duas_ocorrencias_falha() {
+    let t = Tmp::new("write-ancora");
+    let f = t.path("cfg.txt");
+    std::fs::write(&f, "X=1\nX=1\n").unwrap();
+    let fs = f.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::WriteGlob("**".into())],
+        None,
+        vec![write_replace(1, lit(&fs), lit("X=1"), lit("X=2"))],
+        lit("done"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-wr02"));
+    assert_eq!(r.code, 2);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "write");
+    assert!(j["error"]["got"].as_str().unwrap().contains("2"));
+    // 0 ocorrencias idem
+    std::fs::write(&f, "nada\n").unwrap();
+    let r2 = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-wr03"));
+    assert_eq!(r2.code, 2);
+    assert!(jout(&r2)["error"]["got"].as_str().unwrap().contains("0"));
+}
+
+#[test]
+fn write_toctou_recheca_grant_no_uso() {
+    let t = Tmp::new("write-toctou");
+    let f = t.path("out/f.txt");
+    let fs = f.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::WriteGlob("dist/*".into())],
+        None,
+        vec![write_set(1, lit(&fs), lit("x"), None)],
+        lit("done"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-to01"));
+    assert_eq!(r.code, 3);
+    assert_eq!(jout(&r)["error"]["rule"], "grant");
+    assert!(!f.exists(), "efeito não deve rolar sem grant");
+}
+
+// ===== assert =====
+
+#[test]
+fn assert_operacoes() {
+    let t = Tmp::new("assert-ops");
+    let mk = |negate: bool, lhs: Expr, op: CmpOp, rhs: Expr| {
+        script(vec![], None, vec![assert_stmt(1, negate, lhs, op, rhs)], lit("ok"))
+    };
+    let o = |s: &Script| runtime::run(s, &plan(vec![]), &opts(&t.path("st"), true, "r-as01")).code;
+    // structural
+    assert_eq!(o(&mk(false, lit("a"), CmpOp::Eq, lit("a"))), 0);
+    assert_eq!(o(&mk(false, lit("a"), CmpOp::Ne, lit("b"))), 0);
+    assert_eq!(o(&mk(false, litn(1.0), CmpOp::Lt, litn(2.0))), 0);
+    assert_eq!(o(&mk(false, litn(2.0), CmpOp::Ge, litn(2.0))), 0);
+    // contains: substring | elemento de lista | chave de map
+    assert_eq!(o(&mk(false, lit("erro fatal"), CmpOp::Contains, lit("fatal"))), 0);
+    assert_eq!(
+        o(&mk(false, Expr::Literal(Value::List(vec![Value::Num(3.0)])), CmpOp::Contains, litn(3.0))),
+        0
+    );
+    assert_eq!(
+        o(&mk(false, Expr::Literal(Value::Null), CmpOp::Eq, Expr::Literal(Value::Null))),
+        0
+    );
+    // map contains chave
+    let mp = Expr::Literal(Value::Map(BTreeMap::from([("k".to_string(), Value::Num(1.0))])));
+    assert_eq!(o(&mk(false, mp, CmpOp::Contains, lit("k"))), 0);
+    // like: glob, nunca regex
+    assert_eq!(o(&mk(false, lit("arquivo-10.txt"), CmpOp::Like, lit("arquivo-*.txt"))), 0);
+    // not
+    assert_eq!(o(&mk(true, lit("x"), CmpOp::Contains, lit("erro"))), 0);
+    // num entre nao-numeros: code 2
+    assert_eq!(o(&mk(false, lit("1"), CmpOp::Lt, litn(2.0))), 2);
+}
+
+#[test]
+fn assert_falha_code1_aborta_e_journal_registra() {
+    let t = Tmp::new("assert-fail");
+    let out_file = t.path("side.txt");
+    let ofs = out_file.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::WriteGlob("**".into())],
+        None,
+        vec![
+            assert_stmt(1, false, litn(1.0), CmpOp::Eq, litn(2.0)),
+            write_set(2, lit(&ofs), lit("nao deveria rolar"), None),
+        ],
+        lit("nunca"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-af01"));
+    assert_eq!(r.code, 1);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "assert");
+    assert_eq!(j["steps"], 1);
+    // nada rolou apos o assert falho
+    assert!(!out_file.exists());
+    let recs = journal_records(&t.path("st"), "r-af01");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["result"]["ok"], false);
+}
+
+// ===== guards: when =====
+
+#[test]
+fn when_falso_skip_registrado_sem_efeito() {
+    let t = Tmp::new("when-skip");
+    let out_file = t.path("skip.txt");
+    let ofs = out_file.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::WriteGlob("**".into()), Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![
+            write_set(1, lit(&ofs), lit("antes"), Some("w")),
+            exec_stmt(2, vec![lit("/bin/echo"), lit("x")], None, vec![Guard::When(Expr::Literal(Value::Bool(false)))]),
+        ],
+        varp("w", vec![key("mode")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-wh01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // $w = retorno do write {path,bytes,mode}
+    assert_eq!(jout(&r)["return"], "create");
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "antes");
+    let recs = journal_records(&t.path("st"), "r-wh01");
+    assert_eq!(recs[1]["result"]["skipped"], true);
+    // quando true: verbo rola
+    let s2 = script(
+        vec![Grant::WriteGlob("**".into()), Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/echo"), lit("rolou")], None, vec![Guard::When(Expr::Literal(Value::Bool(true)))])],
+        lit("ok"),
+    );
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, "r-wh02"));
+    assert_eq!(r2.code, 0);
+    assert_eq!(journal_records(&t.path("st"), "r-wh02")[0]["verb"], "exec");
+}
+
+// ===== vars/rebind =====
+
+#[test]
+fn rebind_e_var_indefinida_code3() {
+    let t = Tmp::new("rebind");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![
+            exec_stmt(1, vec![lit("/bin/echo"), lit("a")], Some("x"), vec![]),
+            exec_stmt(2, vec![lit("/bin/echo"), lit("b")], Some("x"), vec![]),
+        ],
+        lit("ok"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-rb01"));
+    assert_eq!(r.code, 3);
+    assert_eq!(jout(&r)["error"]["rule"], "rebind");
+    // var indefinida
+    let s2 = script(vec![], None, vec![], var("fantasma"));
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, "r-rb02"));
+    assert_eq!(r2.code, 3);
+    assert_eq!(jout(&r2)["error"]["rule"], "var");
+}
+
+// ===== parallel =====
+
+#[test]
+fn parallel_map_por_nome_e_nondet() {
+    let t = Tmp::new("parallel");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![
+            par_stmt(
+                1,
+                vec![
+                    ("a", exec_stmt(2, vec![lit("/bin/echo"), lit("A")], Some("ra"), vec![])),
+                    ("b", exec_stmt(3, vec![lit("/bin/echo"), lit("B")], Some("rb"), vec![])),
+                ],
+                "rs",
+            ),
+            assert_stmt(4, false, varp("rs", vec![key("a"), key("code")]), CmpOp::Eq, litn(0.0)),
+            assert_stmt(5, false, varp("rs", vec![key("b"), key("out")]), CmpOp::Eq, lit("B\n")),
+        ],
+        var("rs"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-pl01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    let j = jout(&r);
+    let ret = j["return"].as_object().unwrap();
+    assert!(ret.contains_key("a") && ret.contains_key("b"));
+    // journal: 1 record do parallel com nondet = ordem de conclusao (2 nomes)
+    let recs = journal_records(&t.path("st"), "r-pl01");
+    let par = recs.iter().find(|x| x["verb"] == "parallel").expect("record parallel");
+    let order = par["nondet"]["order"].as_array().unwrap();
+    assert_eq!(order.len(), 2);
+    assert!(order.contains(&serde_json::json!("a")) && order.contains(&serde_json::json!("b")));
+    assert_eq!(par["result"]["a"]["code"], 0.0);
+    // branches nao rebindam idents externos
+    assert!(recs.iter().find(|x| x["verb"] == "parallel").is_some());
+}
+
+#[test]
+fn parallel_branch_ve_ident_externo() {
+    let t = Tmp::new("parallel-env");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into()), Grant::WriteGlob("**".into())],
+        None,
+        vec![
+            exec_stmt(1, vec![lit("/bin/echo"), lit("Z")], Some("z"), vec![]),
+            par_stmt(
+                2,
+                vec![(
+                    "w",
+                    write_set(3, lit(&t.path("br.txt").to_string_lossy()), varp("z", vec![key("out")]), Some("lw")),
+                )],
+                "rs",
+            ),
+        ],
+        varp("rs", vec![key("w"), key("mode")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-pl02"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // branch leu $z.out do escopo externo (clone)
+    assert_eq!(std::fs::read_to_string(t.path("br.txt")).unwrap(), "Z\n");
+    assert_eq!(jout(&r)["return"], "create");
+}
+
+// ===== spill no return =====
+
+#[test]
+fn return_grande_vira_spill_com_referencia() {
+    let t = Tmp::new("spill-ret");
+    let grande = (0..20).map(|i| format!("linha{i}")).collect::<Vec<_>>().join("\n");
+    let s = script(vec![], None, vec![], Expr::Literal(Value::Str(grande.clone())));
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-sp01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    let j = jout(&r);
+    let sp = j["return"]["spill"].as_str().expect("return com referencia spill");
+    assert!(sp.ends_with("return.out"));
+    let conteudo = std::fs::read_to_string(sp).unwrap();
+    assert!(conteudo.contains("linha19"));
+    assert_eq!(j["spill"].as_array().unwrap().len(), 1);
+    // valor pequeno: inline, sem spill
+    let s2 = script(vec![], None, vec![], lit("pequeno"));
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, "r-sp02"));
+    assert_eq!(jout(&r2)["return"], "pequeno");
+    assert_eq!(jout(&r2)["spill"].as_array().unwrap().len(), 0);
+}
+
+// ===== resume =====
+
+#[test]
+fn resume_from_recarrega_checkpoint_e_continua_seq() {
+    let t = Tmp::new("resume");
+    let missing = t.path("data.txt");
+    let ms = missing.to_string_lossy().to_string();
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into()), Grant::ReadGlob("**".into()), Grant::WriteGlob("**".into())],
+        None,
+        vec![
+            exec_stmt(1, vec![lit("/bin/echo"), lit("ok1")], Some("a"), vec![]),
+            read_stmt(2, lit(&ms), None, "b", vec![]),
+            // passo 3 usa $a.out: prova que o checkpoint do passo 1 foi restaurado
+            write_set(3, lit(&t.path("eco.txt").to_string_lossy()), varp("a", vec![key("out")]), None),
+        ],
+        var("b"),
+    );
+    // run 1: falha no passo 2 (arquivo falta)
+    let r1 = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-res01"));
+    assert_eq!(r1.code, 2, "{}", r1.out);
+    assert_eq!(jout(&r1)["steps"], 2);
+    // agente corrige o mundo externo e retoma do passo 2
+    std::fs::write(&missing, "conteudo-corrigido").unwrap();
+    let r2 = runtime::resume(&s, &plan(vec![]), 2, &opts(&t.path("st"), true, "r-res01"));
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    let j = jout(&r2);
+    assert_eq!(j["return"], "conteudo-corrigido");
+    // $a do passo 1 restaurado do checkpoint (write do passo 3 usou)
+    assert_eq!(std::fs::read_to_string(t.path("eco.txt")).unwrap(), "ok1\n");
+    // journal da mesma run continua o seq (nao recomeca em 1)
+    let recs = journal_records(&t.path("st"), "r-res01");
+    assert!(recs.len() >= 3, "records: {}", recs.len());
+    let seqs: Vec<u64> = recs.iter().map(|x| x["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<u64>>());
+    // checkpoint avancou para o passo 3
+    let cp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(t.path("st/runs/r-res01/checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cp["step"], 3);
+    assert_eq!(cp["idents"]["b"], "conteudo-corrigido");
+}
+
+// ===== gate =====
+
+#[test]
+fn gate_sem_aprovacao_code3_com_plano() {
+    let t = Tmp::new("gate");
+    let s = script(
+        vec![Grant::WriteGlob("**".into())],
+        None,
+        vec![write_set(1, lit(&t.path("out/f.txt").to_string_lossy()), lit("x"), None)],
+        lit("done"),
+    );
+    let gates = vec!["write:out/f".to_string()];
+    // sem -y: code 3, rule gate, plano no stdout, nada rolou
+    let r = runtime::run(&s, &plan(gates.clone()), &opts(&t.path("st"), false, "r-gt01"));
+    assert_eq!(r.code, 3);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "gate");
+    assert_eq!(j["error"]["fix_hint"], "-y to approve");
+    assert!(j.get("plan").is_some(), "stdout deve carregar o plano");
+    assert!(!t.path("out/f.txt").exists());
+    // com -y: roda
+    let r2 = runtime::run(&s, &plan(gates), &opts(&t.path("st"), true, "r-gt02"));
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    assert!(t.path("out/f.txt").exists());
+}
+
+// ===== http (loopback std-only) =====
+
+#[test]
+fn http_get_loopback_json_e_pipe() {
+    let t = Tmp::new("http-get");
+    let port = serve_once(|mut s| {
+        let _req = read_request(&mut s);
+        let resp = http_resp(200, r#"{"tag": "v1.2.3", "n": 8}"#);
+        let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+    });
+    let url = format!("http://127.0.0.1:{port}/releases/latest");
+    let s = script(
+        vec![Grant::HttpHost("127.0.0.1".into())],
+        None,
+        vec![
+            http_stmt(1, Method::Get, lit(&url), None, Some(Pipe::Path(vec![key("tag")])), "tag", vec![]),
+            assert_stmt(2, false, var("tag"), CmpOp::Eq, lit("v1.2.3")),
+        ],
+        var("tag"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ht01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], "v1.2.3");
+}
+
+#[test]
+fn http_post_body_json_sem_pipe() {
+    let t = Tmp::new("http-post");
+    let port = serve_once(|mut s| {
+        let req = read_request(&mut s);
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let resp = http_resp(201, &format!(r#"{{"ok": true, "echo": {body}}}"#));
+        let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+    });
+    let url = format!("http://127.0.0.1:{port}/v1/report");
+    let s = script(
+        vec![Grant::HttpHost("127.0.0.1".into())],
+        None,
+        vec![
+            http_stmt(
+                1,
+                Method::Post,
+                lit(&url),
+                Some(Expr::Literal(mapv(vec![("status", Value::Str("ok".into())), ("build", Value::Str("main-42".into()))]))),
+                None,
+                "r",
+                vec![],
+            ),
+            assert_stmt(2, false, varp("r", vec![key("status")]), CmpOp::Eq, litn(201.0)),
+            assert_stmt(3, false, varp("r", vec![key("json"), key("echo"), key("build")]), CmpOp::Eq, lit("main-42")),
+        ],
+        varp("r", vec![key("json"), key("ok")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ht02"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], true);
+}
+
+#[test]
+fn http_plain_remoto_code3_sem_rede() {
+    let t = Tmp::new("http-plain");
+    let s = script(
+        vec![Grant::HttpHost("example.com".into())],
+        None,
+        vec![http_stmt(1, Method::Get, lit("http://example.com/x"), None, None, "r", vec![])],
+        var("r"),
+    );
+    // nenhuma rede: a validacao plain-http precede connect
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ht03"));
+    assert_eq!(r.code, 3, "{}", r.out);
+    assert_eq!(jout(&r)["error"]["rule"], "http");
+}
+
+#[test]
+fn http_sem_grant_de_host_code3() {
+    let t = Tmp::new("http-grant");
+    let s = script(
+        vec![Grant::HttpHost("api.github.com".into())],
+        None,
+        vec![http_stmt(1, Method::Get, lit("https://outro.example.com/x"), None, None, "r", vec![])],
+        var("r"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ht04"));
+    assert_eq!(r.code, 3);
+    assert_eq!(jout(&r)["error"]["rule"], "grant");
+}
+
+#[test]
+fn http_timeout_budget_code2() {
+    let t = Tmp::new("http-timeout");
+    let port = serve_once(|mut s| {
+        let _req = read_request(&mut s);
+        std::thread::sleep(std::time::Duration::from_millis(1500)); // nunca responde
+    });
+    let url = format!("http://127.0.0.1:{port}/x");
+    let s = script(
+        vec![Grant::HttpHost("127.0.0.1".into())],
+        None,
+        vec![http_stmt(1, Method::Get, lit(&url), None, None, "r", vec![Guard::BudgetMs(200)])],
+        var("r"),
+    );
+    let t0 = std::time::Instant::now();
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ht05"));
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(t0.elapsed().as_millis() < 1000);
+    assert_eq!(jout(&r)["error"]["rule"], "budget");
+}
+
+// ===== MapLit (amendo de interface: valores dinâmicos em map literal) =====
+
+#[test]
+fn map_lit_return_com_var_resolvida() {
+    let t = Tmp::new("maplit");
+    let s = script(
+        vec![Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![exec_stmt(1, vec![lit("/bin/echo"), lit("v")], Some("x"), vec![])],
+        // return {k: $x.out} → stdout return {"k":"v\n"}
+        Expr::MapLit(vec![("k".to_string(), varp("x", vec![key("out")]))]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ml01"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    let j = jout(&r);
+    assert_eq!(j["return"]["k"], "v\n");
+    // map vazio e aninhado com literal
+    let s2 = script(
+        vec![],
+        None,
+        vec![],
+        Expr::MapLit(vec![
+            ("a".to_string(), lit("x")),
+            ("b".to_string(), Expr::MapLit(vec![("c".to_string(), litn(3.0))])),
+        ]),
+    );
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, "r-ml02"));
+    assert_eq!(r2.code, 0);
+    let j2 = jout(&r2);
+    assert_eq!(j2["return"]["a"], "x");
+    assert_eq!(j2["return"]["b"]["c"], 3.0);
+}
+
+#[test]
+fn map_lit_http_body_resolvido() {
+    let t = Tmp::new("maplit-http");
+    let port = serve_once(|mut s| {
+        let req = read_request(&mut s);
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let resp = http_resp(200, &format!(r#"{{"echo": {body}}}"#));
+        let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+    });
+    let url = format!("http://127.0.0.1:{port}/x");
+    let s = script(
+        vec![Grant::HttpHost("127.0.0.1".into()), Grant::ExecPrefix("/bin/echo".into())],
+        None,
+        vec![
+            exec_stmt(1, vec![lit("/bin/echo"), lit("main-42")], Some("b"), vec![]),
+            // http POST json {build: $b.out} — body serializa o valor RESOLVIDO
+            http_stmt(
+                2,
+                Method::Post,
+                lit(&url),
+                Some(Expr::MapLit(vec![("build".to_string(), varp("b", vec![key("out")]))])),
+                None,
+                "r",
+                vec![],
+            ),
+        ],
+        varp("r", vec![key("json"), key("echo"), key("build")]),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-ml03"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], "main-42\n");
+}
+
+// ===== CLI =====
+
+#[test]
+fn cli_uso_e_subcomandos_basicos() {
+    // sem args / comando invalido / flags invalidas → exit 3 + uso no stderr
+    assert_eq!(cli_main(vec![]), 3);
+    assert_eq!(cli_main(vec!["nao-existe".into()]), 3);
+    assert_eq!(cli_main(vec!["run".into()]), 3);
+    assert_eq!(cli_main(vec!["run".into(), "f.e".into(), "--xi".into()]), 3);
+    assert_eq!(cli_main(vec!["grammar".into(), "--format".into(), "xml".into()]), 3);
+    // verbs: doc viva (exit 0)
+    assert_eq!(cli_main(vec!["verbs".into()]), 0);
+    // grammar: API congelada do front (stub por enquanto — CLI funciona parcial)
+    assert_eq!(cli_main(vec!["grammar".into()]), 0);
+    assert_eq!(cli_main(vec!["grammar".into(), "--format".into(), "gbnf".into()]), 0);
+    // help
+    assert_eq!(cli_main(vec!["--help".into()]), 0);
+}
+
+#[test]
+fn cli_run_arquivo_inexistente_e_parse_invalido() {
+    // arquivo inexistente → exit 3
+    assert_eq!(cli_main(vec!["run".into(), "/nao/existe.e".into()]), 3);
+    // dialeto fechado: verbo inexistente = erro de parse SEMPRE → exit 3 (API congelada do front,
+    // seja stub ou real; o CLI trata Err de parse normalmente)
+    let t = Tmp::new("cli-parse");
+    let f = t.path("s.e");
+    std::fs::write(&f, "lang: 1\neffects: [exec:cargo]\nverbo_inexistente foo\nreturn 1\n").unwrap();
+    let fs = f.to_string_lossy().to_string();
+    assert_eq!(cli_main(vec!["run".into(), fs.clone()]), 3);
+    assert_eq!(cli_main(vec!["dry".into(), fs.clone()]), 3);
+    assert_eq!(cli_main(vec!["resume".into(), fs, "--from".into(), "2".into()]), 3);
+    // resume sem --from → exit 3
+    let t2 = Tmp::new("cli-resume-args");
+    let f2 = t2.path("s.e");
+    std::fs::write(&f2, "return 1\n").unwrap();
+    assert_eq!(cli_main(vec!["resume".into(), f2.to_string_lossy().to_string()]), 3);
+}
+
+#[test]
+fn cli_journal_filtra_e_imprime() {
+    // journal no cwd do teste; cleanup no Drop
+    let guard = Tmp::new("cli-jrnl");
+    let run_dir = std::path::Path::new(".ergon/runs/r-jrn1");
+    std::fs::create_dir_all(run_dir).expect("mkdir runs");
+    let mk = |seq: u64, step: usize, verb: &str| {
+        serde_json::json!({
+            "seq": seq, "step": step, "verb": verb, "effect": format!("{verb}:x"),
+            "args_hash": format!("sha256:{verb}"), "attempt": 1,
+            "started_ms": 1u64, "ended_ms": 2u64, "nondet": serde_json::Value::Null,
+            "result": serde_json::Value::Null, "spill": serde_json::Value::Null
+        })
+        .to_string()
+    };
+    std::fs::write(
+        run_dir.join("journal.jsonl"),
+        format!("{}\n{}\n{}\n", mk(1, 1, "exec"), mk(2, 2, "read"), mk(3, 2, "exec")),
+    )
+    .unwrap();
+    // todos
+    assert_eq!(cli_main(vec!["journal".into(), "r-jrn1".into()]), 0);
+    // filtro verb=exec
+    assert_eq!(
+        cli_main(vec!["journal".into(), "r-jrn1".into(), "--filter".into(), "verb=exec".into()]),
+        0
+    );
+    // --from step
+    assert_eq!(
+        cli_main(vec!["journal".into(), "r-jrn1".into(), "--from".into(), "2".into()]),
+        0
+    );
+    // run inexistente → exit 3
+    assert_eq!(cli_main(vec!["journal".into(), "r-naoexiste".into()]), 3);
+    let _ = guard;
+    let _ = std::fs::remove_dir_all(run_dir);
+}
+
+#[test]
+fn micro_schema_formatos() {
+    // ok: {code, steps, run, return, spill} — 1 linha
+    let t = Tmp::new("schema");
+    let s = script(vec![], None, vec![], lit("fim"));
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, "r-msch"));
+    assert_eq!(r.out.lines().count(), 1, "micro-schema em 1 linha");
+    let j = jout(&r);
+    for k in ["code", "steps", "run", "return", "spill"] {
+        assert!(j.get(k).is_some(), "campo {k} ausente: {}", r.out);
+    }
+    // falha: {code, steps, run, error, spill}
+    let s2 = script(vec![], None, vec![assert_stmt(1, false, lit("x"), CmpOp::Eq, lit("y"))], lit("fim"));
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, "r-msc2"));
+    let j2 = jout(&r2);
+    for k in ["code", "steps", "run", "error", "spill"] {
+        assert!(j2.get(k).is_some(), "campo {k} ausente: {}", r2.out);
+    }
+    assert_eq!(j2["error"]["line"], 1);
+}

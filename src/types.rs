@@ -56,6 +56,8 @@ pub enum Expr {
     Var { name: String, path: Vec<PathSeg> },
     /// <expr> | .a.b  |  <expr> | length
     Piped { src: Box<Expr>, pipe: Pipe },
+    /// {k: expr, ...} — map literal com valores dinâmicos (chave IDENT|STRING)
+    MapLit(Vec<(String, Expr)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -1,5 +1,390 @@
-//! BACK (impl-back): CLI — SPEC §8. Substituir o stub.
-pub fn cli_main(args: Vec<String>) -> i32 {
-    let _ = args;
+//! BACK: CLI — SPEC §8, CONTRACTS 19. Uso no stderr em exit 3; state .ergon/ no cwd.
+
+use crate::types::{Plan, RunOpts, Script};
+
+const USAGE: &str = "\
+uso: ergon <comando> [args]
+  run <file> [-y]                    executa (gate interativo no plano; -y aprova)
+  dry <file>                         plano JSON sem executar
+  resume <file> --from N [-y]        re-executa do passo N (journal/checkpoint da última run)
+  journal <run-id> [--filter verb=X] [--from N]   registros JSONL da run
+  grammar [--format ebnf|gbnf]       gramática embutida
+  verbs                              doc viva dos 6 verbos + catálogo de erros
+exit: 0 ok · 1 assert · 2 verbo · 3 parse/grant/conflito/gate";
+
+const VERBS_DOC: &str = "\
+ergon v0.1 — 6 verbos (SPEC §4)
+
+exec SLOT+ [@retry N|@budget DUR|@when expr] [-> ident]
+  efeito exec:<argv0>; grant exec:<prefix>* | exec:*
+  argv de string|number|list (sem word-splitting; nunca shell string)
+  retorno {out, err, code, ms}; code!=0 NÃO aborta (assert decide)
+  out/err truncados 15 linhas e 2KB; restante em spill
+  falhas → code 2: spawn impossível (argv0) ou budget
+read PATH [| .a.b | length] -> ident
+  efeito read:<path>; texto UTF-8; bind obrigatório
+  pipe sobre string = coerção JSON (falha → code 2, fix_hint \"conteúdo não é JSON\")
+  length: string=chars · list=elems · map=keys · null=0
+write PATH = expr | PATH += expr | PATH replace ANCORa with NOVA
+  efeito write:<path>; TOCTOU: grant re-checado no uso
+  retorno {path, bytes, mode}; âncora exata única: 0 ou >=2 ocorrências → code 2
+http METHOD URL [json expr] [| .a] -> ident
+  efeito http:<host>; https implícito; http:// SOMENTE loopback (senão code 3)
+  retorno {status, json, ms}; timeout 30s (@budget sobrepõe); body application/json
+assert [not] expr OP expr
+  zero efeitos; ops: == != < <= > >= contains like (like=glob, nunca regex)
+  falha → code 1, aborta, journal registra
+parallel [ nome: stmt ... ] -> ident
+  retorno map por branch; conflito de escrita entre branches → code 3
+  ordem de conclusão gravada como nondet; merge por nome determinístico
+
+guards: @retry N (0-3; backoff 250ms·2^(n-1)) · @budget DUR (s|m|h) · @when expr (skip registrado)
+exit: 0 ok · 1 assert falhou · 2 verbo falhou (code!=0, IO, http, budget) · 3 parse/grant/conflito/gate
+erro (fixo): {line, rule, expected, got, blocked_effect, fix_hint}
+rule: parse|grant|conflict|rebind|var|gate|assert|exec|read|write|http|budget|journal";
+
+fn usage_exit3() -> i32 {
+    eprintln!("{USAGE}");
     3
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// run_id = "r-" + 6 hex de (epoch_ms xor pid) — CONTRACTS 19
+fn gen_run_id() -> String {
+    let ms = now_ms();
+    let pid = std::process::id() as u64;
+    format!("r-{:06x}", (ms ^ pid) & 0xff_ffff)
+}
+
+fn state_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(".ergon")
+}
+
+fn read_script(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("leitura de {path}: {e}"))
+}
+
+fn fail_json(code: i32, ej: &crate::types::ErrJson) -> String {
+    serde_json::json!({ "code": code, "steps": 0, "run": "", "error": ej, "spill": [] }).to_string()
+}
+
+/// gate interativo: com gates no plano e sem -y, pergunta no stdin (y aprova)
+fn prompt_gates(gates: &[String]) -> bool {
+    if gates.is_empty() {
+        return false;
+    }
+    eprintln!("plano exige aprovação: {}", gates.join(", "));
+    eprint!("aprovar? [y/N] ");
+    use std::io::Write as _;
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    line.trim() == "y" || line.trim() == "Y"
+}
+
+fn last_run_id() -> Option<String> {
+    let p = state_dir().join("last_run.txt");
+    let txt = std::fs::read_to_string(p).ok()?;
+    let id = txt.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    Some(id)
+}
+
+fn save_last_run(id: &str) {
+    let dir = state_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("last_run.txt"), id);
+    }
+}
+
+pub fn cli_main(args: Vec<String>) -> i32 {
+    let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        return usage_exit3();
+    };
+    let rest = &args[1..];
+    match cmd {
+        "run" => cli_run(rest),
+        "dry" => cli_dry(rest),
+        "resume" => cli_resume(rest),
+        "journal" => cli_journal(rest),
+        "grammar" => cli_grammar(rest),
+        "verbs" => {
+            println!("{VERBS_DOC}");
+            0
+        }
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            0
+        }
+        _ => usage_exit3(),
+    }
+}
+
+fn parse_flags(rest: &[String], allow_y: bool, need_from: bool) -> Result<(Option<String>, bool, Option<usize>), i32> {
+    let mut file: Option<String> = None;
+    let mut y = false;
+    let mut from: Option<usize> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        if a == "-y" {
+            if !allow_y {
+                return Err(usage_exit3());
+            }
+            y = true;
+        } else if a == "--from" {
+            let Some(v) = rest.get(i + 1) else {
+                return Err(usage_exit3());
+            };
+            match v.parse::<usize>() {
+                Ok(n) if n >= 1 => from = Some(n),
+                _ => {
+                    eprintln!("--from exige inteiro >= 1");
+                    return Err(usage_exit3());
+                }
+            }
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(usage_exit3());
+        } else if file.is_none() {
+            file = Some(a.clone());
+        } else {
+            return Err(usage_exit3());
+        }
+        i += 1;
+    }
+    if file.is_none() || (need_from && from.is_none()) {
+        return Err(usage_exit3());
+    }
+    Ok((file, y, from))
+}
+
+fn cli_run(rest: &[String]) -> i32 {
+    let Ok((Some(file), mut y, _)) = parse_flags(rest, true, false) else {
+        return usage_exit3();
+    };
+    let src = match read_script(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            let ej = crate::verbs::err(0, "parse", "arquivo legível", e, "all", "confira o caminho do script");
+            println!("{}", fail_json(3, &ej));
+            eprintln!("ergon: run {file}: arquivo ilegível");
+            return 3;
+        }
+    };
+    let script = match crate::parse(&src) {
+        Ok(s) => s,
+        Err(ej) => {
+            // front ainda stub: CLI trata Err de parse normalmente (funciona parcial)
+            println!("{}", fail_json(3, &ej));
+            return 3;
+        }
+    };
+    let plan = crate::analyze(&script);
+    if y || prompt_gates(&plan.gates) {
+        y = true;
+    }
+    let opts = RunOpts {
+        approve: y,
+        from_step: None,
+        run_id: gen_run_id(),
+        state_dir: state_dir(),
+    };
+    let r = crate::runtime::run(&script, &plan, &opts);
+    save_last_run(&opts.run_id);
+    println!("{}", r.out);
+    r.code
+}
+
+fn cli_dry(rest: &[String]) -> i32 {
+    let Ok((Some(file), _, _)) = parse_flags(rest, false, false) else {
+        return usage_exit3();
+    };
+    let src = match read_script(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ergon: dry {file}: {e}");
+            return 3;
+        }
+    };
+    let script = match crate::parse(&src) {
+        Ok(s) => s,
+        Err(ej) => {
+            println!("{}", serde_json::json!({ "code": 3, "errors": [ej] }).to_string());
+            return 3;
+        }
+    };
+    let plan = crate::analyze(&script);
+    dry_out(&plan)
+}
+
+fn dry_out(plan: &Plan) -> i32 {
+    // CONTRACTS 18: exit 0 se plan.errors vazio; senão exit 3 com "errors" no topo
+    if plan.errors.is_empty() {
+        println!("{}", serde_json::json!({ "plan": plan }).to_string());
+        0
+    } else {
+        println!(
+            "{}",
+            serde_json::json!({ "plan": plan, "errors": plan.errors, "code": 3 }).to_string()
+        );
+        3
+    }
+}
+
+fn cli_resume(rest: &[String]) -> i32 {
+    let Ok((Some(file), mut y, Some(from))) = parse_flags(rest, true, true) else {
+        return usage_exit3();
+    };
+    let src = match read_script(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            let ej = crate::verbs::err(0, "parse", "arquivo legível", e, "all", "confira o caminho do script");
+            println!("{}", fail_json(3, &ej));
+            return 3;
+        }
+    };
+    let script: Script = match crate::parse(&src) {
+        Ok(s) => s,
+        Err(ej) => {
+            println!("{}", fail_json(3, &ej));
+            return 3;
+        }
+    };
+    let plan = crate::analyze(&script);
+    if y || prompt_gates(&plan.gates) {
+        y = true;
+    }
+    // continua a run mais recente (journal da mesma run_id continua o seq — CONTRACTS 16)
+    let run_id = last_run_id().unwrap_or_else(gen_run_id);
+    let opts = RunOpts {
+        approve: y,
+        from_step: Some(from),
+        run_id: run_id.clone(),
+        state_dir: state_dir(),
+    };
+    let r = crate::runtime::resume(&script, &plan, from, &opts);
+    save_last_run(&run_id);
+    println!("{}", r.out);
+    r.code
+}
+
+fn cli_journal(rest: &[String]) -> i32 {
+    let Some(id) = rest.first().map(|s| s.as_str()) else {
+        return usage_exit3();
+    };
+    if id.starts_with('-') {
+        return usage_exit3();
+    }
+    let mut filter_verb: Option<String> = None;
+    let mut from: usize = 0;
+    let mut i = 1;
+    while i < rest.len() {
+        let a = &rest[i];
+        if let Some(v) = a.strip_prefix("--filter") {
+            // --filter verb=X ou --filter=verb=X
+            let arg = v.strip_prefix('=').map(|x| x.to_string()).or_else(|| rest.get(i + 1).cloned());
+            match arg {
+                Some(spec) => {
+                    if let Some(verb) = spec.strip_prefix("verb=") {
+                        filter_verb = Some(verb.to_string());
+                    } else {
+                        eprintln!("filtro suportado: verb=X");
+                        return usage_exit3();
+                    }
+                }
+                None => return usage_exit3(),
+            }
+            if !v.starts_with('=') {
+                i += 1;
+            }
+        } else if a == "--from" {
+            match rest.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) if n >= 1 => from = n,
+                _ => {
+                    eprintln!("--from exige inteiro >= 1");
+                    return usage_exit3();
+                }
+            }
+            i += 1;
+        } else if a.starts_with('-') {
+            return usage_exit3();
+        } else {
+            return usage_exit3();
+        }
+        i += 1;
+    }
+    let path = state_dir().join("runs").join(id).join("journal.jsonl");
+    let txt = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ergon: journal {id}: {e}");
+            return 3;
+        }
+    };
+    for l in txt.lines() {
+        if l.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<crate::types::JournalRecord>(l) else {
+            continue; // linha parcial de crash anterior: ignora no replay
+        };
+        if let Some(v) = &filter_verb {
+            if &rec.verb != v {
+                continue;
+            }
+        }
+        if rec.step < from {
+            continue;
+        }
+        println!("{l}");
+    }
+    0
+}
+
+fn cli_grammar(rest: &[String]) -> i32 {
+    let mut fmt = String::from("ebnf");
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        if let Some(v) = a.strip_prefix("--format") {
+            let f = v.strip_prefix('=').map(|x| x.to_string()).or_else(|| rest.get(i + 1).cloned());
+            match f {
+                Some(x) => {
+                    fmt = x;
+                    if !v.starts_with('=') {
+                        i += 1;
+                    }
+                }
+                None => return usage_exit3(),
+            }
+        } else {
+            return usage_exit3();
+        }
+        i += 1;
+    }
+    match fmt.as_str() {
+        "ebnf" => {
+            println!("{}", crate::grammar_ebnf());
+            0
+        }
+        "gbnf" => {
+            println!("{}", crate::grammar_gbnf());
+            0
+        }
+        other => {
+            eprintln!("formato inválido: {other} (use ebnf|gbnf)");
+            3
+        }
+    }
 }
