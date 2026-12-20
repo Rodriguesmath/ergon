@@ -1,0 +1,23 @@
+[package]
+name = "ergon"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = "0.23"
+webpki-roots = "0.26"
+
+[lib]
+name = "ergon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ergon"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
