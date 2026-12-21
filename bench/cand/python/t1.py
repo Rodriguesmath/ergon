@@ -1,5 +1,7 @@
 import json
-from pathlib import Path
 
-data = json.loads(Path("in.json").read_text())
-Path("out.txt").write_text(data["version"])
+with open("in.json") as f:
+    data = json.load(f)
+
+with open("out.txt", "w") as f:
+    f.write(data["version"])

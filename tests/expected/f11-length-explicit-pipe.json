@@ -1,0 +1,20 @@
+{
+  "exit": 0,
+  "stdout": {
+    "code": 0,
+    "steps": 5,
+    "run": "r-XXXX",
+    "return": {"chars": 11, "items": 5},
+    "spill": []
+  },
+  "harness": {
+    "args": ["-y"],
+    "tags": ["back"],
+    "ignore": [],
+    "partial": {},
+    "mkdir": [],
+    "disk": {
+      "l.json": "[3,1,4,1,5]"
+    }
+  }
+}

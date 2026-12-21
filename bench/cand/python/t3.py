@@ -1,6 +1,12 @@
 import shutil
-from pathlib import Path
 
-Path("a.txt").write_text("ergon")
+with open("a.txt", "w") as f:
+    f.write("ergon")
+
 shutil.copyfile("a.txt", "b.txt")
-Path("n.txt").write_text(str(len(Path("b.txt").read_text())))
+
+with open("a.txt") as f:
+    n = len(f.read())
+
+with open("n.txt", "w") as f:
+    f.write(str(n))

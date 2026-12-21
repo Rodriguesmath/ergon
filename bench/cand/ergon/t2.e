@@ -6,4 +6,4 @@ parallel [
 ] -> rs
 write out.txt = $rs.a.out
 write out.txt += $rs.b.out
-return "ok"
+return {a: $rs.a.out, b: $rs.b.out}
