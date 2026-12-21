@@ -168,7 +168,7 @@ pub struct Script {
 }
 
 // ===== Plano (saída de analyze; SPEC §1 pipeline) =====
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VerbTag {
     Exec,
@@ -179,13 +179,13 @@ pub enum VerbTag {
     Parallel,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Sched {
     Seq,
     Par(Vec<String>),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanStep {
     pub step: usize,
     pub line: usize,
@@ -194,7 +194,7 @@ pub struct PlanStep {
     pub sched: Sched,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
     pub lang: u32,
     pub steps: Vec<PlanStep>,
@@ -204,7 +204,7 @@ pub struct Plan {
 }
 
 // ===== Erro (SPEC §6 — formato fixo) =====
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrJson {
     pub line: usize,
     pub rule: String, // parse|grant|conflict|rebind|var|gate|assert|exec|read|write|http|budget|journal

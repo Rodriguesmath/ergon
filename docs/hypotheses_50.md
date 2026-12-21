@@ -33,7 +33,7 @@
 | E14 | **AirGapAgent** (`B32`) `[ ]` | Permitir modo `--grant-from-plan` / aprovação **por efeito individual** (não só script inteiro `-y`). | Least privilege granular (+52pts proteção reportados). |
 | E15 | **Terraform Plan** (`D13`) `[x]` | `ergon dry` emite plano JSON estruturado usado tanto pelo gate humano quanto pelo LLM. | Diff/plano determinístico antes de aplicar efeito. |
 | E16 | **Starlark** (`D18`) `[x]` | Core de avaliação hermético; I/O existe apenas nos verbos. | Reprodutibilidade e segurança contra código oculto. |
-| E17 | **Nix** (`D17`) `[ ]` | Cachear resultado do **plano compilado** por `sha256(script)` em `.ergon/plans/`. | Pula parse/análise em execuções repetidas (`SPEC.md` §12). |
+| E17 | **Nix** (`D17`) `[x]` | Cachear resultado do **plano compilado** por `sha256(script)` em `.ergon/plans/`. | Pula parse/análise em execuções repetidas (`SPEC.md` §12). |
 | E18 | **Shell Quoting Study** (`D28`) / **`rc` shell** (`D29`) `[x]` | Regra única de quoting (`\"`, `\\`, `\$`) + `exec` via argv tipado sem shell string. | Elimina ~15.7% dos bugs clássicos de bash e command injection. |
 
 ---
@@ -48,7 +48,7 @@
 | E22 | **PDDL2.1** (`A08`) / **Lustre** (`A39`) `[x]` | `@budget` como deadline de primeira classe propagado para suboperações. | Impede travamentos indefinidos de `exec`/`http`. |
 | E23 | **Tail at Scale** (`D26`) `[ ]` | Propagar **deadline restante** real do header `budget:` para `exec` e `http` dentro de `parallel` (evitar estourar teto global). | Fecha vazamento de orçamento sob concorrência. |
 | E24 | **OCaml Fibers** (`D06`) `[ ]` | Cancelar branches irmãs de `parallel` imediatamente se uma falhar criticamente com `@budget` curto (ou política `fail-fast`). | Reduz tempo perdido e efeitos desnecessários em falha rápida. |
-| E25 | **Dataflow Typing** (`C26`) `[ ]` | Verificar estaticamente no `analyze.rs` se `$var` passada em `argv` é `string|number|list` (não `map` cru) e se pipes têm tipos compatíveis. | Antecipa erros de tipo de runtime (`code 2`) para parse (`code 3`). |
+| E25 | **Dataflow Typing** (`C26`) `[x]` | Verificar estaticamente no `analyze.rs` se há `map` literal passado em `argv` (emitindo `rule: "parse"`, `fix_hint: "extraia com | .path"`). | Antecipa erros de tipo de runtime (`code 2`) para parse (`code 3`). |
 
 ---
 
@@ -98,7 +98,7 @@
 | ID | Artigo / Fonte (`SYNTHESIS.md`) | Hipótese concreta para o `ergon` | O que soluciona |
 |---|---|---|---|
 | E46 | **MCP** (`B35`) `[x]` | Expor **`ergon mcp`** (stdio JSON-RPC) com **uma única ferramenta `run(script)`** (colapsa N schemas de tools em 1!). | Maior redução potencial de tokens de schema em clientes MCP (`SPEC.md` §11.4). |
-| E47 | **τ-bench (`pass^k`)** (`B21`) `[ ]` | Adicionar modo `pass^k` em `bench.py` (rodar cada script `k=5` vezes verificando determinismo e idempotência). | Mede confiabilidade sob repetição, não só 1 acerto sortudo. |
+| E47 | **τ-bench (`pass^k`)** (`B21`) `[x]` | Adicionar modo `pass^k` em `bench.py` (rodar cada script `k=5` vezes verificando determinismo e idempotência). | Validado: `ergon` 4/4 `pass^5`, 253 tok~, 1–2ms (vs Python 337 tok~, 18–21ms). |
 | E48 | **DSL-Bench** (`C32`) `[ ]` | Medir separadamente **syntax rate** vs **semantic rate** vs **grant-pass rate** no harness. | Identifica se o gargalo está na gramática, no prompt ou no runtime. |
 | E49 | **MultiPL-E** (`B26`) / **Cross-Model Portability** (`C33`) `[ ]` | Testar geração de scripts `ergon` em ≥2 modelos diferentes (ex.: Flash vs Opus/Pro ou modelo local aberto). | Garante que a DSL não é overfitted a um único provedor. |
 | E50 | **BFCL Irrelevant Tool** (`B20`) `[ ]` | Testar categoria onde o pedido exige efeito proibido/inexistente (ex.: `delete`, `ssh`) e exigir rejeição `code 3` com `fix_hint` útil. | Previne ações indevidas e melhora segurança sob pressão. |

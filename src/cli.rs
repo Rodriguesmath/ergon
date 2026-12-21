@@ -205,6 +205,27 @@ fn parse_flags(rest: &[String], allow_y: bool, need_from: bool) -> Result<(Optio
     Ok((file, y, from))
 }
 
+/// E17: Cache validated `Plan` JSON by `sha256(script)` under `.ergon/plans/`.
+fn analyze_cached(src: &str, script: &crate::types::Script) -> Plan {
+    let key = crate::journal::sha256_hex(src.as_bytes());
+    let dir = state_dir().join("plans");
+    let path = dir.join(format!("{key}.json"));
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(p) = serde_json::from_str::<Plan>(&raw) {
+            return p;
+        }
+    }
+    let plan = crate::analyze(script);
+    if plan.errors.is_empty() {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(js) = serde_json::to_string(&plan) {
+                let _ = std::fs::write(&path, js);
+            }
+        }
+    }
+    plan
+}
+
 fn cli_run(rest: &[String]) -> i32 {
     let Ok((Some(file), mut y, _)) = parse_flags(rest, true, false) else {
         return usage_exit3();
@@ -226,7 +247,7 @@ fn cli_run(rest: &[String]) -> i32 {
             return 3;
         }
     };
-    let plan = crate::analyze(&script);
+    let plan = analyze_cached(&src, &script);
     if y || prompt_gates(&plan.gates) {
         y = true;
     }
@@ -269,7 +290,7 @@ fn cli_dry(rest: &[String]) -> i32 {
             return 3;
         }
     };
-    let plan = crate::analyze(&script);
+    let plan = analyze_cached(&src, &script);
     dry_out(&plan)
 }
 

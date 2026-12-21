@@ -35,16 +35,28 @@ def run(lang, tid):
     s = open(src).read()
     return ok, len(s), tok(s), ms
 if __name__ == "__main__":
-    langs = sys.argv[1:] or ["ergon", "python"]
+    argv = sys.argv[1:]
+    passk = 1
+    if "--passk" in argv:
+        i = argv.index("--passk")
+        passk = max(1, int(argv[i + 1]))
+        argv = argv[:i] + argv[i + 2:]
+    langs = argv or ["ergon", "python"]
     print("prompts:"); [print(f"  {k}: {v[0]}") for k, v in TASKS.items()]
-    tot = {l: [0, 0, 0] for l in langs}
+    tot = {l: [0, 0, 0, 0] for l in langs}
     print(f"{'task':5}" + "".join(f"{l:>26}" for l in langs))
     for tid in TASKS:
         row = f"{tid:5}"
         for l in langs:
-            r = run(l, tid)
-            if r is None: row += f"{'-':>26}"; continue
-            ok, b, t, ms = r; tot[l][0] += ok; tot[l][1] += t; tot[l][2] += 1
-            row += f"{('PASS' if ok else 'FAIL')+f' {t}tok {ms:.0f}ms':>26}"
+            runs = [run(l, tid) for _ in range(passk)]
+            if runs[0] is None: row += f"{'-':>26}"; continue
+            all_ok = all(r[0] for r in runs)
+            avg_ms = sum(r[3] for r in runs) / passk
+            t = runs[0][2]
+            tot[l][0] += runs[0][0]; tot[l][1] += t; tot[l][2] += 1; tot[l][3] += all_ok
+            lbl = ("PASS" if all_ok else "FAIL") + (f"^{passk}" if passk > 1 else "")
+            row += f"{lbl+f' {t}tok {avg_ms:.0f}ms':>26}"
         print(row)
-    for l, (p, t, n) in tot.items(): print(f"{l}: {p}/{n} pass, {t} tok~ total")
+    for l, (p, t, n, pk) in tot.items():
+        extra = f", pass^{passk}: {pk}/{n}" if passk > 1 else ""
+        print(f"{l}: {p}/{n} pass, {t} tok~ total{extra}")

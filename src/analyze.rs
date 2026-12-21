@@ -167,6 +167,16 @@ impl<'a> An<'a> {
                     self.grant_exec(st.line, a0, blocked);
                 }
                 for e in argv {
+                    if matches!(e, Expr::MapLit(_)) {
+                        self.err(
+                            st.line,
+                            "parse",
+                            "argv escalar (string|number|list)",
+                            "map literal em argv",
+                            blocked,
+                            "extraia com | .path",
+                        );
+                    }
                     self.expr(e, defined, st.line, blocked);
                 }
                 self.guards(guards, defined, st.line, blocked);
