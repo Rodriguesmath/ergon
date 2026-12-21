@@ -1,4 +1,15 @@
-import subprocess as s
-from concurrent.futures import ThreadPoolExecutor as T
-with T() as x: r=list(x.map(lambda w:s.run(["echo",w],capture_output=True,text=True).stdout,["alpha","beta"]))
-open("out.txt","w").write("".join(r))
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+cmds = ["echo alpha", "echo beta"]
+
+
+def run(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+with ThreadPoolExecutor(max_workers=2) as ex:
+    results = list(ex.map(run, cmds))
+
+Path("out.txt").write_text("\n".join(results))

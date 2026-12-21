@@ -459,7 +459,7 @@ mod tests {
         let sc = script(
             vec![Grant::ReadGlob("Cargo.toml".into())],
             vec![
-                stmt(3, StmtKind::Read { path: s("Cargo.toml"), pipe: None, guards: vec![], bind: Some("v".into()) }),
+                stmt(3, StmtKind::Read { path: s("Cargo.toml"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("v".into()) }),
                 stmt(4, StmtKind::Assert { negate: false, lhs: v("v"), op: CmpOp::Eq, rhs: Expr::Literal(Value::Num(1.0)) }),
             ],
             v("v"),
@@ -528,12 +528,12 @@ mod tests {
     #[test]
     fn grants_read_write_glob_e_var() {
         // literal fora do glob → erro
-        let sc = script(vec![Grant::ReadGlob("src/**".into())], vec![stmt(2, StmtKind::Read { path: s("dist/x"), pipe: None, guards: vec![], bind: Some("r".into()) })], v("r"));
+        let sc = script(vec![Grant::ReadGlob("src/**".into())], vec![stmt(2, StmtKind::Read { path: s("dist/x"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) })], v("r"));
         let p = analyze(&sc);
         assert_eq!(p.errors[0].rule, "grant");
         assert_eq!(p.errors[0].fix_hint, "{\"read\": \"dist/x\"} added to effects");
         // path var exige **
-        let sc = script(vec![Grant::ReadGlob("src/**".into())], vec![stmt(2, StmtKind::Read { path: v("p"), pipe: None, guards: vec![], bind: Some("r".into()) })], v("r"));
+        let sc = script(vec![Grant::ReadGlob("src/**".into())], vec![stmt(2, StmtKind::Read { path: v("p"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) })], v("r"));
         let p = analyze(&sc);
         assert_eq!(p.errors[0].fix_hint, "{\"read\": \"**\"} added to effects");
         // com ** e var definida em passo anterior: limpo
@@ -541,7 +541,7 @@ mod tests {
             vec![Grant::ReadGlob("**".into()), Grant::ExecAny],
             vec![
                 stmt(2, StmtKind::Exec { argv: vec![s("/bin/true")], guards: vec![], bind: Some("p".into()) }),
-                stmt(3, StmtKind::Read { path: v("p"), pipe: None, guards: vec![], bind: Some("r".into()) }),
+                stmt(3, StmtKind::Read { path: v("p"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) }),
             ],
             v("r"),
         );
@@ -556,17 +556,17 @@ mod tests {
 
     #[test]
     fn grants_http_host() {
-        let sc = script(vec![Grant::HttpHost("127.0.0.1".into())], vec![stmt(2, StmtKind::Http { method: Method::Get, url: s("127.0.0.1:8123/x"), body: None, pipe: None, guards: vec![], bind: Some("r".into()) })], v("r"));
+        let sc = script(vec![Grant::HttpHost("127.0.0.1".into())], vec![stmt(2, StmtKind::Http { method: Method::Get, url: s("127.0.0.1:8123/x"), body: None, pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) })], v("r"));
         let p = analyze(&sc);
         assert!(p.errors.is_empty(), "{:?}", p.errors);
         assert_eq!(p.steps[0].effect, "http:127.0.0.1"); // porta fora do efeito
         assert_eq!(p.gates, vec!["http:127.0.0.1".to_string()]);
         // host errado
-        let sc = script(vec![Grant::HttpHost("api.github.com".into())], vec![stmt(2, StmtKind::Http { method: Method::Get, url: s("127.0.0.1:8123/x"), body: None, pipe: None, guards: vec![], bind: Some("r".into()) })], v("r"));
+        let sc = script(vec![Grant::HttpHost("api.github.com".into())], vec![stmt(2, StmtKind::Http { method: Method::Get, url: s("127.0.0.1:8123/x"), body: None, pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) })], v("r"));
         let p = analyze(&sc);
         assert_eq!(p.errors[0].fix_hint, "{\"http\": \"127.0.0.1\"} added to effects");
         // URL var → erro grant (MVP)
-        let sc = script(vec![Grant::HttpHost("x".into())], vec![stmt(2, StmtKind::Http { method: Method::Get, url: v("u"), body: None, pipe: None, guards: vec![], bind: Some("r".into()) })], v("r"));
+        let sc = script(vec![Grant::HttpHost("x".into())], vec![stmt(2, StmtKind::Http { method: Method::Get, url: v("u"), body: None, pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) })], v("r"));
         assert!(analyze(&sc).errors[0].fix_hint.contains("URL literal"));
     }
 
@@ -576,7 +576,7 @@ mod tests {
         let sc = script(
             vec![Grant::ReadGlob("**".into()), Grant::WriteGlob("dist/*".into())],
             vec![
-                stmt(2, StmtKind::Read { path: s("a"), pipe: None, guards: vec![], bind: Some("ok".into()) }),
+                stmt(2, StmtKind::Read { path: s("a"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("ok".into()) }),
                 stmt(3, StmtKind::Write { path: s("dist/x"), op: WriteOp::Set(v("undef")), guards: vec![], bind: None }),
             ],
             v("ok"),
@@ -606,8 +606,8 @@ mod tests {
         let sc = script(
             vec![Grant::ReadGlob("**".into())],
             vec![
-                stmt(2, StmtKind::Read { path: s("a"), pipe: None, guards: vec![], bind: Some("x".into()) }),
-                stmt(3, StmtKind::Read { path: s("b"), pipe: None, guards: vec![], bind: Some("x".into()) }),
+                stmt(2, StmtKind::Read { path: s("a"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("x".into()) }),
+                stmt(3, StmtKind::Read { path: s("b"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("x".into()) }),
             ],
             v("x"),
         );
@@ -621,8 +621,8 @@ mod tests {
             vec![Grant::ReadGlob("**".into())],
             vec![stmt(2, StmtKind::Parallel {
                 branches: vec![
-                    br("a", StmtKind::Read { path: s("a"), pipe: None, guards: vec![], bind: Some("r".into()) }, 3),
-                    br("b", StmtKind::Read { path: s("b"), pipe: None, guards: vec![], bind: Some("r".into()) }, 4),
+                    br("a", StmtKind::Read { path: s("a"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) }, 3),
+                    br("b", StmtKind::Read { path: s("b"), pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) }, 4),
                 ],
                 bind: Some("rs".into()),
             })],
@@ -702,7 +702,7 @@ mod tests {
             vec![
                 stmt(2, StmtKind::Write { path: s("dist/x"), op: WriteOp::Set(Expr::Literal(Value::Num(1.0))), guards: vec![], bind: None }),
                 stmt(3, StmtKind::Write { path: s("dist/x"), op: WriteOp::Set(Expr::Literal(Value::Num(2.0))), guards: vec![], bind: None }),
-                stmt(4, StmtKind::Http { method: Method::Get, url: s("h/p"), body: None, pipe: None, guards: vec![], bind: Some("r".into()) }),
+                stmt(4, StmtKind::Http { method: Method::Get, url: s("h/p"), body: None, pipes: vec![Pipe::Json], guards: vec![], bind: Some("r".into()) }),
                 stmt(5, StmtKind::Assert { negate: false, lhs: v("r"), op: CmpOp::Eq, rhs: Expr::Literal(Value::Num(1.0)) }),
             ],
             v("r"),

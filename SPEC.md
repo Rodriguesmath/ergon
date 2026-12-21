@@ -45,15 +45,15 @@ effect    ::= "exec" [ ":" WORD [ "*" ] ]
 stmt      ::= ( verb | parallel ) [ "->" IDENT ] NL
 verb      ::= exec_ | read_ | write_ | http_ | assert_
 exec_     ::= "exec" SLOT+ guard*
-read_     ::= "read" SLOT pipe? guard*
+read_     ::= "read" SLOT pipe* guard*
 write_    ::= "write" SLOT ( "=" | "+=" ) expr guard*
            | "write" SLOT "replace" SLOT "with" SLOT guard*
-http_     ::= "http" METHOD SLOT [ "json" expr ] pipe? guard*
+http_     ::= "http" METHOD SLOT [ "json" expr ] pipe* guard*
 assert_   ::= "assert" "not"? expr OP expr
 parallel  ::= "parallel" "[" ( IDENT ":" stmt )+ "]"
 guard     ::= "@" ( "retry" INT | "budget" DUR | "when" expr )
-pipe      ::= "|" ( path | "length" )
-expr      ::= ( literal | "$" IDENT path? ) pipe?
+pipe      ::= "|" ( "." | path | "length" )
+expr      ::= ( literal | "$" IDENT path? ) pipe*
 literal   ::= INT | FLOAT | STRING | "true" | "false" | "null" | map
 map       ::= "{" ( ( IDENT | STRING ) ":" expr )* "}"
 path      ::= ( "." IDENT | "[" INT "]" | "[]" )+
@@ -67,6 +67,10 @@ Notas léxicas:
 - Tokenização: `->` só é bind quando cercado de espaço (evita colisão com flags `-x`; fronteira de token testada no motor — §D7, C07).
 - Palavras reservadas (não podem ser IDENT): os 6 verbos + `return`, `parallel`, `effects`, `lang`, `budget`, `retry`, `when`, `json`, `replace`, `with`, `length`, `not`, `contains`, `like`.
 - Comentários: linha iniciada por `#`. Sem comentário inline (1 linha = 1 efeito, sem ruído).
+- Pipes **encadeáveis**, aplicados da esquerda para a direita: `read x | . | .version | length`.
+- `| .` (ponto sozinho) = **parse JSON explícito** do valor atual (string → valor tipado); erro se o conteúdo não for JSON, com fix_hint `"conteúdo não é JSON"`.
+- `| .a.b` = navegação; mantém coerção JSON implícita quando o valor é string (compat, §D26).
+- `| length` = **caracteres sobre string (sempre, sem coerção)**, itens sobre list, chaves sobre map, 0 sobre null. Para contar itens de JSON: `read x | . | length` — a regra é explícita e não surpreende.
 - Terminais: `INT/FLOAT` padrão; `DUR ::= INT ("s"|"m"|"h")`; `HOST` = hostname sem esquema e sem path; `GLOB`: `*` = um nível, `**` = qualquer profundidade, sem curinga = literal exato; `SLOT` = um token livre (path, flag, URL, bareword) sem produção gramatical interna — slot não é responsabilidade do parser (§D4; NL2Bash).
 
 ---
@@ -95,7 +99,7 @@ exec SLOT+ @guards? -> r?
 read PATH pipe? -> r      (bind obrigatório)
 ```
 - Efeito: `read:path`. Texto puro (binário: fora do v0 — decisão aberta).
-- Retorno: `string`; com pipe: valor navegado.
+- Retorno: `string`; com pipes: valor transformado (parse explícito `| .`, navegação `| .a`, ou `length`).
 
 ### write
 ```
@@ -262,6 +266,13 @@ effects: [read:package.json]
 read package.json | .dependencies -> deps
 assert $deps contains "zincos"
 return $deps
+
+# 11. pipes encadeados: parse JSON explícito + length de itens
+lang: 1
+effects: [read:lista.json, write:out.txt]
+read lista.json | . | length -> n
+write out.txt = $n
+return $n
 
 # 10. fluxo de falha → resume (CLI)
 # ergon dry deploy.e      → plano: 3 efeitos

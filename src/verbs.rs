@@ -239,7 +239,32 @@ fn canon_grant_ok(line: usize, verb: &str, path: &str, canon: &std::path::Path, 
     Ok(canon.to_string_lossy().into_owned())
 }
 
-pub fn read(line: usize, path: &str, pipe: Option<&Pipe>, grants: &[String]) -> Result<Value, VFail> {
+/// v0.2: aplicação de UM pipe (SPEC §2 notes). Left-to-right; valor atual entra.
+/// Json: parse explícito ("| .") — exige string; erro se não for JSON.
+/// Path: navegação; mantém coerção JSON implícita quando o valor é string (compat §D26).
+/// Length: sem coerção (string=chars sempre, list=itens, map=chaves, null=0).
+pub fn apply_pipe(line: usize, v: Value, pipe: &Pipe, rule: &str, effect: &str) -> Result<Value, VFail> {
+    match pipe {
+        Pipe::Json => match v {
+            Value::Str(s) => Value::from_json(&s).map_err(|_| {
+                vfail(2, err(line, rule, "JSON válido", "conteúdo não é JSON", effect, "conteúdo não é JSON"))
+            }),
+            other => Err(vfail(2, err(line, rule, "string para | .", other.type_name(), effect, "| . exige string; use | .a para navegar"))),
+        },
+        Pipe::Path(segs) => match v {
+            Value::Str(s) => {
+                let j = Value::from_json(&s).map_err(|_| {
+                    vfail(2, err(line, rule, "JSON válido", "conteúdo não é JSON", effect, "conteúdo não é JSON"))
+                })?;
+                Ok(nav(j, segs))
+            }
+            other => Ok(nav(other, segs)),
+        },
+        Pipe::Length => Ok(length_value(line, &v, effect)),
+    }
+}
+
+pub fn read(line: usize, path: &str, pipes: &[Pipe], grants: &[String]) -> Result<Value, VFail> {
     let effect = format!("read:{path}");
     let canon = std::fs::canonicalize(path)
         .map_err(|e| vfail(2, err(line, "read", path, e.to_string(), &effect, "confira o caminho do arquivo")))?;
@@ -260,16 +285,12 @@ pub fn read(line: usize, path: &str, pipe: Option<&Pipe>, grants: &[String]) -> 
     let s = String::from_utf8(buf).map_err(|_| {
         vfail(2, err(line, "read", "texto UTF-8", "binário", &effect, "v0: somente texto UTF-8"))
     })?;
-    match pipe {
-        None => Ok(Value::Str(s)),
-        Some(Pipe::Path(segs)) => {
-            // pipe sobre string = coercao JSON do conteudo
-            let v = Value::from_json(&s)
-                .map_err(|_| vfail(2, err(line, "read", "JSON válido", "conteúdo não é JSON", &effect, "conteúdo não é JSON")))?;
-            Ok(nav(v, segs))
-        }
-        Some(Pipe::Length) => Ok(length_value(line, &Value::Str(s), &effect)),
+    // v0.2: pipes aplicados da esquerda para a direita sobre o conteúdo (string inicial)
+    let mut v = Value::Str(s);
+    for p in pipes {
+        v = apply_pipe(line, v, p, "read", &effect)?;
     }
+    Ok(v)
 }
 
 /// pipe length: string=chars, list=elems, map=keys, null=0
@@ -406,7 +427,7 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     .clone()
 }
 
-pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget_ms: u64) -> Result<Value, VFail> {
+pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget_ms: u64, pipes: &[Pipe]) -> Result<Value, VFail> {
     let mname = method_name(method);
     let (https, host, port, pathq) = parse_url(line, url)?;
     let effect = format!("http:{host}");
@@ -501,6 +522,15 @@ pub fn http(line: usize, method: Method, url: &str, body: Option<&Value>, budget
     }
     let ms = t0.elapsed().as_millis() as u64;
     let (status, body_txt) = parse_resp(line, &resp, &effect, method)?;
+    // v0.2: pipes aplicam-se sobre o BODY cru (string) da esquerda para a direita;
+    // sem pipes → wrapper {status, json, ms} (json = Value|Null)
+    if !pipes.is_empty() {
+        let mut v = Value::Str(body_txt);
+        for p in pipes {
+            v = apply_pipe(line, v, p, "http", &effect)?;
+        }
+        return Ok(v);
+    }
     let json = Value::from_json(&body_txt).unwrap_or(Value::Null);
     let mut m = std::collections::BTreeMap::new();
     m.insert("status".to_string(), Value::Num(status as f64));

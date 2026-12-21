@@ -127,8 +127,8 @@ fn padrao_2_read_write() {
     let s = ok(P2);
     assert_eq!(s.stmts.len(), 2);
     match &s.stmts[0].kind {
-        StmtKind::Read { pipe: Some(Pipe::Path(segs)), bind, .. } => {
-            assert_eq!(segs, &vec![PathSeg::Key("package".into()), PathSeg::Key("version".into())]);
+        StmtKind::Read { pipes, bind, .. } => {
+            assert_eq!(pipes, &vec![Pipe::Path(vec![PathSeg::Key("package".into()), PathSeg::Key("version".into())])]);
             assert_eq!(bind.as_deref(), Some("v"));
         }
         _ => panic!("read mal formado"),
@@ -541,6 +541,62 @@ fn neg_parallel_65_branches() {
     }
     src.push_str("] -> rs\nreturn 1");
     assert!(parse(&src).is_ok());
+}
+
+// ===== exemplos canônicos: SPEC §9 + examples/build.e devem parsear =====
+
+#[test]
+fn exemplos_spec9_e_build_e_parseiam() {
+    // SPEC §9 ex.1-9 + 11 (ex.10 é fluxo de CLI, não é script)
+    let exemplos: &[(&str, &str)] = &[
+        ("ex1", "lang: 1\neffects: [exec:cargo*]\nexec cargo build --release -> b\nassert $b.code == 0\nexec cargo test -> t\nassert $t.code == 0\nreturn {tests: $t.out}"),
+        ("ex2", "lang: 1\neffects: [read:Cargo.toml, write:dist/*]\nread Cargo.toml | .package.version -> v\nwrite dist/VERSION = $v\nreturn $v"),
+        ("ex3", "lang: 1\neffects: [http:api.github.com, write:dist/*]\nhttp GET api.github.com/repos/Rodriguesmath/zincos/releases/latest | .tag_name -> tag\nwrite dist/TAG = $tag\nreturn $tag"),
+        ("ex4", "lang: 1\neffects: [http:status.example.com]\nhttp POST status.example.com/v1/report json {status: \"ok\", build: \"main-42\"} -> r\nassert $r.status == 201\nreturn {posted: true}"),
+        ("ex5", "lang: 1\neffects: [write:src/config.rs]\nwrite src/config.rs replace \"TIMEOUT_SECS: 30\" with \"TIMEOUT_SECS: 60\"\nreturn \"edited\""),
+        ("ex6", "lang: 1\neffects: [exec:make*]\nparallel [\n  unit: exec make test-unit\n  e2e: exec make test-e2e @budget 120s\n] -> rs\nassert $rs.unit.code == 0\nassert $rs.e2e.code == 0\nreturn {unit: $rs.unit.code, e2e: $rs.e2e.code}"),
+        ("ex7", "lang: 1\neffects: [exec:flake-runner*, read:target/report.json]\nexec flake-runner --rerun-failed @retry 3 @budget 90s -> f\nassert $f.code == 0\nread target/report.json | .summary.passed -> p\nreturn $p"),
+        ("ex8", "lang: 1\neffects: [read:build.log]\nread build.log -> log\nassert not $log contains \"error:\"\nreturn {clean: true}"),
+        ("ex9", "lang: 1\neffects: [read:package.json]\nread package.json | .dependencies -> deps\nassert $deps contains \"zincos\"\nreturn $deps"),
+        ("ex11", "lang: 1\neffects: [read:lista.json, write:out.txt]\nread lista.json | . | length -> n\nwrite out.txt = $n\nreturn $n"),
+    ];
+    for (nome, src) in exemplos {
+        parse(src).unwrap_or_else(|e| panic!("{nome} não parseou: {e:?}"));
+    }
+    // examples/build.e
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/build.e"))
+        .expect("examples/build.e");
+    parse(&src).unwrap_or_else(|e| panic!("build.e não parseou: {e:?}"));
+}
+
+// ===== v0.2: pipes explícitos e encadeáveis =====
+
+#[test]
+fn pipes_encadeados_explicitos() {
+    // SPEC §9.11: read lista.json | . | length -> n → pipes [Json, Length]
+    let s = ok("lang: 1\neffects: [read:lista.json, write:out.txt]\nread lista.json | . | length -> n\nwrite out.txt = $n\nreturn $n");
+    match &s.stmts[0].kind {
+        StmtKind::Read { pipes, bind, .. } => {
+            assert_eq!(pipes, &vec![Pipe::Json, Pipe::Length]);
+            assert_eq!(bind.as_deref(), Some("n"));
+        }
+        _ => panic!("read mal formado"),
+    }
+    let p = plan("lang: 1\neffects: [read:lista.json, write:out.txt]\nread lista.json | . | length -> n\nwrite out.txt = $n\nreturn $n");
+    clean(&p, "pipes encadeados");
+    // expr com 2 pipes: left-assoc ((x | p1) | p2)
+    let s = ok("lang: 1\neffects: [exec:echo*]\nexec echo x -> r\nreturn $r | . | length");
+    match &s.ret {
+        Expr::Piped { src, pipe: Pipe::Length } => {
+            assert!(matches!(&**src, Expr::Piped { src: inner, pipe: Pipe::Json } if matches!(&**inner, Expr::Var { name, .. } if name == "r")));
+        }
+        _ => panic!("return deveria ser Piped aninhado left-assoc"),
+    }
+    // read/http sem pipe = pipes vazio (pipe* — SPEC §2 corrigido)
+    let s = ok("lang: 1\neffects: [read:**]\nread Cargo.toml -> v\nreturn 1");
+    assert!(matches!(&s.stmts[0].kind, StmtKind::Read { pipes, .. } if pipes.is_empty()));
+    let s = ok("lang: 1\neffects: [http:h]\nhttp GET h/x -> r\nreturn 1");
+    assert!(matches!(&s.stmts[0].kind, StmtKind::Http { pipes, .. } if pipes.is_empty()));
 }
 
 // ===== gramáticas =====

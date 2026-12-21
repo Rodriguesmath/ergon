@@ -6,6 +6,9 @@
 //! exigem bind (SPEC §4); dialeto fechado (§10 rejeita em parse).
 //! Map literal → Expr::MapLit: valores são Expr completos (dinâmicos, ex.
 //! {tests: $t.out} — SPEC §9 ex.1/6). Chaves IDENT|STRING, únicas.
+//! v0.2: pipes encadeáveis (expr pipe*; read/http pipe* — zero ou mais;
+//! "." sozinho = Pipe::Json). Ambiguidade `json expr` vs pipes do verbo:
+//! o expr do corpo é pipe-free no topo (atom) — pipes seguintes são do verbo.
 
 use crate::lexer::{got, lex, perr, StrPart, Tok, TokKind};
 use crate::types::*;
@@ -21,15 +24,15 @@ effect    ::= "exec" [ ":" WORD [ "*" ] ]
 stmt      ::= ( verb | parallel ) [ "->" IDENT ] NL
 verb      ::= exec_ | read_ | write_ | http_ | assert_
 exec_     ::= "exec" SLOT+ guard*
-read_     ::= "read" SLOT pipe? guard*
+read_     ::= "read" SLOT pipe* guard*
 write_    ::= "write" SLOT ( "=" | "+=" ) expr guard*
            | "write" SLOT "replace" SLOT "with" SLOT guard*
-http_     ::= "http" METHOD SLOT [ "json" expr ] pipe? guard*
+http_     ::= "http" METHOD SLOT [ "json" expr ] pipe* guard*
 assert_   ::= "assert" "not"? expr OP expr
 parallel  ::= "parallel" "[" ( IDENT ":" stmt )+ "]"
 guard     ::= "@" ( "retry" INT | "budget" DUR | "when" expr )
-pipe      ::= "|" ( path | "length" )
-expr      ::= ( literal | "$" IDENT path? ) pipe?
+pipe      ::= "|" ( "." | path | "length" )
+expr      ::= ( literal | "$" IDENT path? ) pipe*
 literal   ::= INT | FLOAT | STRING | "true" | "false" | "null" | map
 map       ::= "{" ( ( IDENT | STRING ) ":" expr )* "}"
 path      ::= ( "." IDENT | "[" INT "]" | "[]" )+
@@ -58,19 +61,19 @@ host ::= [A-Za-z0-9.:-]+
 
 stmt ::= exec-stmt | read-stmt | write-stmt | http-stmt | assert-stmt | parallel-stmt
 exec-stmt ::= "exec" ws1 slot (ws1 slot)* (ws1 guard)* bind? ws nl
-read-stmt ::= "read" ws1 slot pipe? (ws1 guard)* bind
+read-stmt ::= "read" ws1 slot (pipe)* (ws1 guard)* bind
 write-stmt ::= "write" ws1 slot ws1 write-op (ws1 guard)* bind? ws nl
 write-op ::= ("=" | "+=") ws1 expr | "replace" ws1 slot ws1 "with" ws1 slot
-http-stmt ::= "http" ws1 method ws1 slot ("json" ws1 expr)? pipe? (ws1 guard)* bind
+http-stmt ::= "http" ws1 method ws1 slot ("json" ws1 expr)? (pipe)* (ws1 guard)* bind
 assert-stmt ::= "assert" ws1 ("not" ws1)? expr ws1 cmp-op ws1 expr ws nl
 parallel-stmt ::= "parallel" ws1 "[" ws nl (branch)+ "]" bind ws nl
 branch ::= ident ws ":" ws1 stmt
 
 guard ::= "@" ws ("retry" ws1 int | "budget" ws1 dur | "when" ws1 expr)
 bind ::= ws1 "->" ws1 ident
-pipe ::= ws "|" ws (path | "length")
+pipe ::= ws "|" ws ("." | path | "length")
 
-expr ::= atom pipe?
+expr ::= atom (ws pipe)*
 atom ::= int | float | string | "true" | "false" | "null" | var | map
 var ::= "$" ident path?
 path ::= ("." ident | "[" int "]" | "[]")+
@@ -136,6 +139,7 @@ pub fn expr_raw(e: &Expr) -> String {
         }
         Expr::Piped { src, pipe } => {
             let p = match pipe {
+                Pipe::Json => ".".to_string(),
                 Pipe::Length => "length".to_string(),
                 Pipe::Path(segs) => {
                     let mut s = String::new();
@@ -477,11 +481,11 @@ impl P {
     fn stmt_read(&mut self, line: usize) -> Result<Stmt, ErrJson> {
         self.bump(); // "read"
         let path = self.slot_expr()?;
-        let pipe = self.pipe_opt()?;
+        let pipes = self.pipes_opt()?;
         let guards = self.guards()?;
         let bind = Some(self.bind_req("read")?);
         self.expect_nl()?;
-        Ok(Stmt { line, kind: StmtKind::Read { path, pipe, guards, bind } })
+        Ok(Stmt { line, kind: StmtKind::Read { path, pipes, guards, bind } })
     }
 
     fn stmt_write(&mut self, line: usize) -> Result<Stmt, ErrJson> {
@@ -546,15 +550,15 @@ impl P {
         let url = self.slot_expr()?;
         let body = if self.at_word("json") {
             self.bump();
-            Some(self.expr()?)
+            Some(self.atom()?) // pipe-free: pipes seguintes são do verbo (resposta)
         } else {
             None
         };
-        let pipe = self.pipe_opt()?;
+        let pipes = self.pipes_opt()?;
         let guards = self.guards()?;
         let bind = Some(self.bind_req("http")?);
         self.expect_nl()?;
-        Ok(Stmt { line, kind: StmtKind::Http { method, url, body, pipe, guards, bind } })
+        Ok(Stmt { line, kind: StmtKind::Http { method, url, body, pipes, guards, bind } })
     }
 
     fn stmt_assert(&mut self, line: usize) -> Result<Stmt, ErrJson> {
@@ -769,17 +773,26 @@ impl P {
         }
     }
 
-    fn pipe_opt(&mut self) -> Result<Option<Pipe>, ErrJson> {
-        if !matches!(self.peek(), Some(Tok { kind: TokKind::Pipe, .. })) {
-            return Ok(None);
+    /// read/http: pipe* (zero ou mais pipes — SPEC §2 corrigido).
+    /// Vec vazio = sem transformação (compat v0.1); 1+N = pipes explícitos (v0.2).
+    fn pipes_opt(&mut self) -> Result<Vec<Pipe>, ErrJson> {
+        let mut pipes: Vec<Pipe> = Vec::new();
+        while matches!(self.peek(), Some(Tok { kind: TokKind::Pipe, .. })) {
+            self.bump();
+            let t = self.bump().ok_or_else(|| {
+                perr(self.last_line(), "pipe (. | path | length) após |", "EOF", "ex.: | . | .version | length")
+            })?;
+            let p = match t.kind {
+                TokKind::Dot => Pipe::Json,
+                TokKind::Path(segs) => Pipe::Path(segs),
+                TokKind::Word(w) if w == "length" => Pipe::Length,
+                k => {
+                    return Err(perr(t.line, "pipe (. | path (.a.b) | length) após |", &got(&k), "ex.: | . | .package.version | length"))
+                }
+            };
+            pipes.push(p);
         }
-        self.bump();
-        match self.bump() {
-            Some(Tok { kind: TokKind::Path(segs), .. }) => Ok(Some(Pipe::Path(segs))),
-            Some(Tok { kind: TokKind::Word(w), .. }) if w == "length" => Ok(Some(Pipe::Length)),
-            Some(t) => Err(perr(t.line, "path (.a.b) ou length após |", &got(&t.kind), "ex.: | .package.version ou | length")),
-            None => Err(perr(self.last_line(), "path (.a.b) ou length após |", "EOF", "ex.: | .package.version")),
-        }
+        Ok(pipes)
     }
 
     /// slot → Expr (argv/path/url/âncora): barewords viram string crua
@@ -831,9 +844,33 @@ impl P {
     }
 
     fn expr_inner(&mut self) -> Result<Expr, ErrJson> {
+        let mut e = self.atom()?;
+        // v0.2: pipes encadeáveis, left-assoc — ((x | p1) | p2)
+        while matches!(self.peek(), Some(Tok { kind: TokKind::Pipe, .. })) {
+            self.bump();
+            let pt = self.bump().ok_or_else(|| {
+                perr(self.last_line(), "pipe (. | path | length) após |", "EOF", "ex.: | . | .version | length")
+            })?;
+            let pipe = match pt.kind {
+                TokKind::Dot => Pipe::Json,
+                TokKind::Path(segs) => Pipe::Path(segs),
+                TokKind::Word(w) if w == "length" => Pipe::Length,
+                k => {
+                    return Err(perr(pt.line, "pipe (. | path (.a.b) | length) após |", &got(&k), "ex.: | . | .package.version | length"))
+                }
+            };
+            e = Expr::Piped { src: Box::new(e), pipe };
+        }
+        Ok(e)
+    }
+
+    /// átomo de expr (sem pipes no topo). Na posição `json expr` do http, o
+    /// expr é pipe-free: pipes seguintes pertencem AO VERBO (resposta), não ao
+    /// body — resolve a ambiguidade expr(pipe*) vs pipe+ do http_ (v0.2).
+    fn atom(&mut self) -> Result<Expr, ErrJson> {
         let t = self.bump().ok_or_else(|| perr(self.last_line(), "expr (literal|$ident|map)", "EOF", "aspas faltando"))?;
         let l = t.line;
-        let atom = match t.kind {
+        Ok(match t.kind {
             TokKind::Num { raw, .. } => {
                 let n: f64 = raw.parse().map_err(|_| perr(l, "número", &raw, "literal inválido"))?;
                 Expr::Literal(Value::Num(n))
@@ -854,20 +891,7 @@ impl P {
             }
             TokKind::LBrace => self.map(l)?,
             k => return Err(perr(l, "expr (literal|$ident|map)", &got(&k), "aspas faltando")),
-        };
-        if matches!(self.peek(), Some(Tok { kind: TokKind::Pipe, .. })) {
-            self.bump();
-            let pipe = match self.bump() {
-                Some(Tok { kind: TokKind::Path(segs), .. }) => Pipe::Path(segs),
-                Some(Tok { kind: TokKind::Word(w), .. }) if w == "length" => Pipe::Length,
-                Some(t) => {
-                    return Err(perr(t.line, "path (.a.b) ou length após |", &got(&t.kind), "ex.: | .package.version ou | length"))
-                }
-                None => return Err(perr(self.last_line(), "path ou length após |", "EOF", "ex.: | .package.version")),
-            };
-            return Ok(Expr::Piped { src: Box::new(atom), pipe });
-        }
-        Ok(atom)
+        })
     }
 
     /// map literal — 1 linha; pares separados por vírgula opcional (SPEC §9 ex.4).
@@ -933,6 +957,7 @@ mod tests {
 
     #[test]
     fn exemplo_canonico_build_e() {
+        // build.e parseia (pipe* em read/http — SPEC §2 corrigido)
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/build.e")).unwrap();
         let s = parse(&src).unwrap();
         assert_eq!(s.lang, 1);
@@ -941,11 +966,64 @@ mod tests {
         assert!(matches!(s.grants[1], Grant::ExecPrefix(ref p) if p == "cargo*"));
         assert!(matches!(s.grants[3], Grant::HttpHost(ref h) if h == "status.example.com"));
         assert_eq!(s.stmts.len(), 7); // return não é stmt
+        // read com pipes (v0.2)
+        match &s.stmts[0].kind {
+            StmtKind::Read { pipes, bind, .. } => {
+                assert_eq!(pipes, &vec![Pipe::Path(vec![PathSeg::Key("package".into()), PathSeg::Key("version".into())])]);
+                assert_eq!(bind.as_deref(), Some("ver"));
+            }
+            _ => panic!("read mal formado"),
+        }
         // parallel com guards nas branches
         assert!(matches!(s.stmts[1].kind, StmtKind::Parallel { ref branches, .. } if branches.len() == 2));
-        // json body: map com literal + valor dinâmico (MapLit)
+        // http SEM pipe (SPEC §9 ex.4 forma) → pipes vazio; body MapLit
         match &s.stmts[5].kind {
-            StmtKind::Http { body: Some(Expr::MapLit(pairs)), .. } => {
+            StmtKind::Http { pipes, body: Some(Expr::MapLit(pairs)), .. } => {
+                assert!(pipes.is_empty());
+                assert_eq!(pairs.len(), 3);
+                assert_eq!(pairs[0].0, "repo");
+                assert_eq!(pairs[0].1, Expr::Literal(Value::Str("zincos".into())));
+                assert!(matches!(&pairs[1].1, Expr::Var { name, .. } if name == "ver"));
+            }
+            _ => panic!("json body deveria ser MapLit"),
+        }
+        // return com valores dinámicos reais (SPEC §9 ex.1/6)
+        match &s.ret {
+            Expr::MapLit(pairs) => {
+                assert_eq!(pairs.len(), 3);
+                assert!(matches!(&pairs[0], (k, Expr::Var { name, .. }) if k == "version" && name == "ver"));
+                assert!(matches!(&pairs[1], (k, Expr::Var { name, path }) if k == "build_ms" && name == "rs"
+                        && path == &vec![PathSeg::Key("build".into()), PathSeg::Key("ms".into())]));
+            }
+            _ => panic!("return deveria ser MapLit"),
+        }
+    }
+
+    #[test]
+    fn script_v02_build_e() {
+        // build.e na forma v0.2 (http com pipe explícito)
+        let src = "lang: 1\neffects: [read:Cargo.toml, exec:cargo*, write:dist/*, http:status.example.com]\nread Cargo.toml | .package.version -> ver\nparallel [\n  build: exec cargo build --release @budget 180s\n  test:  exec cargo test --release @retry 2 @budget 120s\n] -> rs\nassert $rs.build.code == 0\nassert $rs.test.code == 0\nwrite dist/VERSION = $ver\nhttp POST status.example.com/v1/builds json {repo: \"zincos\", version: $ver, status: \"ok\"} | . -> r\nassert $r.status == 201\nreturn {version: $ver, build_ms: $rs.build.ms, test_ms: $rs.test.ms}";
+        let s = parse(src).unwrap();
+        assert_eq!(s.lang, 1);
+        assert_eq!(s.grants.len(), 4);
+        assert!(matches!(s.grants[0], Grant::ReadGlob(ref g) if g == "Cargo.toml"));
+        assert!(matches!(s.grants[1], Grant::ExecPrefix(ref p) if p == "cargo*"));
+        assert!(matches!(s.grants[3], Grant::HttpHost(ref h) if h == "status.example.com"));
+        assert_eq!(s.stmts.len(), 7); // return não é stmt
+        // read com pipes (v0.2)
+        match &s.stmts[0].kind {
+            StmtKind::Read { pipes, bind, .. } => {
+                assert_eq!(pipes, &vec![Pipe::Path(vec![PathSeg::Key("package".into()), PathSeg::Key("version".into())])]);
+                assert_eq!(bind.as_deref(), Some("ver"));
+            }
+            _ => panic!("read mal formado"),
+        }
+        // parallel com guards nas branches
+        assert!(matches!(s.stmts[1].kind, StmtKind::Parallel { ref branches, .. } if branches.len() == 2));
+        // json body: map com literal + valor dinâmico (MapLit) + pipe explícito
+        match &s.stmts[5].kind {
+            StmtKind::Http { pipes, body: Some(Expr::MapLit(pairs)), .. } => {
+                assert_eq!(pipes, &vec![Pipe::Json]);
                 assert_eq!(pairs.len(), 3);
                 assert_eq!(pairs[0].0, "repo");
                 assert_eq!(pairs[0].1, Expr::Literal(Value::Str("zincos".into())));
@@ -962,6 +1040,43 @@ mod tests {
                         && path == &vec![PathSeg::Key("build".into()), PathSeg::Key("ms".into())]));
             }
             _ => panic!("return deveria ser MapLit"),
+        }
+    }
+
+    #[test]
+    fn pipes_encadeados_v02() {
+        // SPEC §9.11: read lista.json | . | length -> n → pipes [Json, Length]
+        let s = parse("lang: 1\neffects: [read:lista.json, write:out.txt]\nread lista.json | . | length -> n\nwrite out.txt = $n\nreturn $n").unwrap();
+        match &s.stmts[0].kind {
+            StmtKind::Read { pipes, bind, .. } => {
+                assert_eq!(pipes, &vec![Pipe::Json, Pipe::Length]);
+                assert_eq!(bind.as_deref(), Some("n"));
+            }
+            _ => panic!("read mal formado"),
+        }
+        // read/http sem pipe = pipes vazio (pipe* — SPEC §2 corrigido)
+        let s = parse("lang: 1\neffects: [read:**]\nread Cargo.toml -> v\nreturn 1").unwrap();
+        assert!(matches!(&s.stmts[0].kind, StmtKind::Read { pipes, .. } if pipes.is_empty()));
+        let s = parse("lang: 1\neffects: [http:h]\nhttp GET h/x -> r\nreturn 1").unwrap();
+        assert!(matches!(&s.stmts[0].kind, StmtKind::Http { pipes, .. } if pipes.is_empty()));
+        // expr com 2 pipes: left-assoc ((x | p1) | p2)
+        let s = parse("lang: 1\neffects: [exec:echo*]\nexec echo x -> r\nreturn $r | . | length").unwrap();
+        match &s.ret {
+            Expr::Piped { src, pipe: Pipe::Length } => {
+                assert!(matches!(&**src, Expr::Piped { src: inner, pipe: Pipe::Json } if matches!(&**inner, Expr::Var { name, .. } if name == "r")));
+            }
+            _ => panic!("return deveria ser Piped aninhado left-assoc"),
+        }
+        // chain com path + json + length
+        let s = parse("lang: 1\neffects: [read:**]\nread f.json | .a | . | length -> n\nreturn $n").unwrap();
+        match &s.stmts[0].kind {
+            StmtKind::Read { pipes, .. } => {
+                assert_eq!(pipes.len(), 3);
+                assert!(matches!(pipes[0], Pipe::Path(_)));
+                assert!(matches!(pipes[1], Pipe::Json));
+                assert!(matches!(pipes[2], Pipe::Length));
+            }
+            _ => panic!(),
         }
     }
 
@@ -1041,9 +1156,9 @@ mod tests {
     fn http_metodo_body_pipe() {
         let s = parse("lang: 1\neffects: [http:127.0.0.1]\nhttp GET 127.0.0.1:8123/x | .tag_name -> tag\nreturn $tag").unwrap();
         match &s.stmts[0].kind {
-            StmtKind::Http { method: Method::Get, url, pipe: Some(Pipe::Path(segs)), bind, .. } => {
+            StmtKind::Http { method: Method::Get, url, pipes, bind, .. } => {
                 assert_eq!(url, &Expr::Literal(Value::Str("127.0.0.1:8123/x".into())));
-                assert_eq!(segs, &vec![PathSeg::Key("tag_name".into())]);
+                assert_eq!(pipes, &vec![Pipe::Path(vec![PathSeg::Key("tag_name".into())])]);
                 assert_eq!(bind.as_deref(), Some("tag"));
             }
             _ => panic!(),

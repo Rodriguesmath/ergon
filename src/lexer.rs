@@ -82,6 +82,8 @@ pub enum TokKind {
     Var { name: String, path: Vec<PathSeg> },
     /// path após `|` (modo path)
     Path(Vec<PathSeg>),
+    /// ponto sozinho após `|` — v0.2: parse JSON explícito (Pipe::Json)
+    Dot,
     Arrow, // -> (cercado de espaço)
     Colon, At, Comma, Pipe,
     LBracket, RBracket, LBrace, RBrace,
@@ -103,6 +105,7 @@ pub fn got(k: &TokKind) -> String {
         TokKind::Str(_) => "\"…\"".into(),
         TokKind::Var { name, .. } => format!("${name}"),
         TokKind::Path(_) => "path".into(),
+        TokKind::Dot => ".".into(),
         TokKind::Arrow => "->".into(),
         TokKind::Colon => ":".into(),
         TokKind::At => "@".into(),
@@ -205,7 +208,16 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, ErrJson> {
         let t = match c {
             '"' => lx.str_scan()?,
             '$' => lx.var_scan()?,
-            '.' | '[' if pm => lx.path_scan()?,
+            // modo path (após `|`): `.a` = path; `.` sozinho = JSON explícito (v0.2)
+            '.' if pm => {
+                if matches!(lx.peek(1), Some(c) if ident_start(c)) {
+                    lx.path_scan()?
+                } else {
+                    lx.i += 1;
+                    Tok { kind: TokKind::Dot, line: lx.line }
+                }
+            }
+            '[' if pm => lx.path_scan()?,
             _ => lx.any_tok()?,
         };
         if matches!(t.kind, TokKind::Pipe) {
@@ -696,6 +708,25 @@ mod tests {
         );
         // pipe sem path: lexer emite [Pipe, Nl]; o erro é do parser
         assert_eq!(kinds("| \n"), vec![TokKind::Pipe, TokKind::Nl]);
+        // v0.2: ponto sozinho = JSON explícito (Dot); encadeável
+        assert_eq!(kinds("| ."), vec![TokKind::Pipe, TokKind::Dot]);
+        assert_eq!(
+            kinds("| . | length"),
+            vec![TokKind::Pipe, TokKind::Dot, TokKind::Pipe, TokKind::Word("length".into())]
+        );
+        assert_eq!(
+            kinds("| .a | . | length"),
+            vec![
+                TokKind::Pipe,
+                TokKind::Path(vec![PathSeg::Key("a".into())]),
+                TokKind::Pipe,
+                TokKind::Dot,
+                TokKind::Pipe,
+                TokKind::Word("length".into())
+            ]
+        );
+        // ponto seguido de ident = path (não Dot)
+        assert!(matches!(kinds("| .x")[1], TokKind::Path(_)));
     }
 
     #[test]

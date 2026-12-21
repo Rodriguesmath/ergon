@@ -34,9 +34,17 @@ fn exec_stmt(line: usize, argv: Vec<Expr>, bind: Option<&str>, guards: Vec<Guard
     }
 }
 fn read_stmt(line: usize, path: Expr, pipe: Option<Pipe>, bind: &str, guards: Vec<Guard>) -> Stmt {
+    // v0.2: campo pipes (Vec); helper aceita Option para compat dos testes antigos
     Stmt {
         line,
-        kind: StmtKind::Read { path, pipe, guards, bind: Some(bind.to_string()) },
+        kind: StmtKind::Read { path, pipes: pipe.into_iter().collect(), guards, bind: Some(bind.to_string()) },
+    }
+}
+/// read com pipes encadeados (v0.2)
+fn read_stmt_pipes(line: usize, path: Expr, pipes: Vec<Pipe>, bind: &str, guards: Vec<Guard>) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Read { path, pipes, guards, bind: Some(bind.to_string()) },
     }
 }
 fn write_set(line: usize, path: Expr, val: Expr, bind: Option<&str>) -> Stmt {
@@ -60,7 +68,7 @@ fn write_replace(line: usize, path: Expr, anchor: Expr, with: Expr) -> Stmt {
 fn http_stmt(line: usize, method: Method, url: Expr, body: Option<Expr>, pipe: Option<Pipe>, bind: &str, guards: Vec<Guard>) -> Stmt {
     Stmt {
         line,
-        kind: StmtKind::Http { method, url, body, pipe, guards, bind: Some(bind.to_string()) },
+        kind: StmtKind::Http { method, url, body, pipes: pipe.into_iter().collect(), guards, bind: Some(bind.to_string()) },
     }
 }
 fn assert_stmt(line: usize, negate: bool, lhs: Expr, op: CmpOp, rhs: Expr) -> Stmt {
@@ -1439,4 +1447,129 @@ fn sec008_caps_de_memoria() {
     let j4 = jout(&r4);
     assert_eq!(j4["error"]["rule"], "exec");
     assert!(j4["error"]["expected"].as_str().unwrap().contains("8 MB"));
+}
+
+// ===== v0.2: pipes explícitos (Pipe::Json, pipes encadeados) =====
+
+#[test]
+fn v02_read_lista_pipe_json_length() {
+    let t = Tmp::new("v02-lista");
+    let _cwd = chdir(&t);
+    std::fs::write("lista.json", "[3, 1, 4, 1, 5]").unwrap();
+    // exemplo 11 do SPEC: read lista.json | . | length → 5 itens
+    let s = script(
+        vec![Grant::ReadGlob("lista.json".into())],
+        None,
+        vec![read_stmt_pipes(1, lit("lista.json"), vec![Pipe::Json, Pipe::Length], "n", vec![])],
+        var("n"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, &rid("v02a")));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], 5.0);
+}
+
+#[test]
+fn v02_read_texto_plano_length_sem_coercao() {
+    let t = Tmp::new("v02-chars");
+    let _cwd = chdir(&t);
+    std::fs::write("x.txt", "abcdef").unwrap();
+    // | length sobre string = caracteres SEMPRE (sem coerção JSON)
+    let s = script(
+        vec![Grant::ReadGlob("x.txt".into())],
+        None,
+        vec![read_stmt(1, lit("x.txt"), Some(Pipe::Length), "n", vec![])],
+        var("n"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, &rid("v02b")));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], 6.0);
+}
+
+#[test]
+fn v02_read_nao_json_pipe_ponto_erro() {
+    let t = Tmp::new("v02-naojson");
+    let _cwd = chdir(&t);
+    std::fs::write("x.txt", "texto puro sem json").unwrap();
+    // "| ." = parse JSON EXPLÍCITO: texto não-JSON → code 2 rule read
+    let s = script(
+        vec![Grant::ReadGlob("x.txt".into())],
+        None,
+        vec![read_stmt(1, lit("x.txt"), Some(Pipe::Json), "v", vec![])],
+        var("v"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, &rid("v02c")));
+    assert_eq!(r.code, 2, "{}", r.out);
+    let j = jout(&r);
+    assert_eq!(j["error"]["rule"], "read");
+    assert!(j["error"]["fix_hint"].as_str().unwrap().contains("conteúdo não é JSON"));
+}
+
+#[test]
+fn v02_expr_piped_aninhado_2_pipes() {
+    let t = Tmp::new("v02-expr");
+    let _cwd = chdir(&t);
+    std::fs::write("lista.json", "[3, 1, 4, 1, 5]").unwrap();
+    // $l | . | length via Expr::Piped aninhado (expr com pipe* = Piped em Piped)
+    let piped = Expr::Piped {
+        src: Box::new(Expr::Piped { src: Box::new(var("l")), pipe: Pipe::Json }),
+        pipe: Pipe::Length,
+    };
+    let s = script(
+        vec![Grant::ReadGlob("lista.json".into())],
+        None,
+        vec![read_stmt(1, lit("lista.json"), None, "l", vec![])],
+        piped,
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, &rid("v02d")));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], 5.0);
+    // compat: | .a sobre string mantém coerção implícita
+    std::fs::write("obj.json", r#"{"a": {"b": 42}}"#).unwrap();
+    let s2 = script(
+        vec![Grant::ReadGlob("obj.json".into())],
+        None,
+        vec![read_stmt(1, lit("obj.json"), Some(Pipe::Path(vec![key("a"), key("b")])), "v", vec![])],
+        var("v"),
+    );
+    let r2 = runtime::run(&s2, &plan(vec![]), &opts(&t.path("st"), true, &rid("v02e")));
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    assert_eq!(jout(&r2)["return"], 42.0);
+}
+
+#[test]
+fn v02_http_pipes_encadeados_sobre_body() {
+    let t = Tmp::new("v02-http");
+    let port = serve_once(|mut s| {
+        let _req = read_request(&mut s);
+        let _ = std::io::Write::write_all(&mut s, http_resp(200, r#"{"tag": "v2.0", "n": 3}"#).as_bytes());
+    });
+    let url = format!("http://127.0.0.1:{port}/x");
+    let s = script(
+        vec![Grant::HttpHost("127.0.0.1".into())],
+        None,
+        vec![
+            // http GET ... | . | .tag → parse explícito do body + navegação
+            read_stmt_pipes_http(1, &url, vec![Pipe::Json, Pipe::Path(vec![key("tag")])], "tag"),
+            assert_stmt(2, false, var("tag"), CmpOp::Eq, lit("v2.0")),
+        ],
+        var("tag"),
+    );
+    let r = runtime::run(&s, &plan(vec![]), &opts(&t.path("st"), true, &rid("v02f")));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(jout(&r)["return"], "v2.0");
+}
+
+/// http com pipes encadeados (v0.2)
+fn read_stmt_pipes_http(line: usize, url: &str, pipes: Vec<Pipe>, bind: &str) -> Stmt {
+    Stmt {
+        line,
+        kind: StmtKind::Http {
+            method: Method::Get,
+            url: lit(url),
+            body: None,
+            pipes,
+            guards: vec![],
+            bind: Some(bind.to_string()),
+        },
+    }
 }

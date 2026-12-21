@@ -79,23 +79,14 @@ fn eval(e: &Expr, env: &BTreeMap<String, Value>, line: usize, blocked: &str) -> 
             };
             Ok(verbs::nav(base, path))
         }
+        // v0.2: pipe (encadeado via Piped aninhado) — semântica centralizada em verbs::apply_pipe
         Expr::Piped { src, pipe } => {
             let v = eval(src, env, line, blocked)?;
-            match pipe {
-                Pipe::Path(segs) => match &v {
-                    // pipe sobre string = coercao JSON (SPEC §3)
-                    Value::Str(s) => {
-                        let j = Value::from_json(s).map_err(|e| RFail {
-                            code: 2,
-                            ej: verbs::err(line, "read", "JSON válido", e, blocked, "conteúdo não é JSON"),
-                            recs: vec![],
-                        })?;
-                        Ok(verbs::nav(j, segs))
-                    }
-                    _ => Ok(verbs::nav(v, segs)),
-                },
-                Pipe::Length => Ok(verbs::length_value(line, &v, blocked)),
-            }
+            verbs::apply_pipe(line, v, pipe, "read", blocked).map_err(|vf| RFail {
+                code: vf.code,
+                ej: vf.ej,
+                recs: vec![],
+            })
         }
         // map literal: valores resolvidos recursivamente no ambiente atual (SPEC §2 map)
         Expr::MapLit(pairs) => {
@@ -452,7 +443,7 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 }
             }
         }
-        StmtKind::Read { path, pipe, .. } => {
+        StmtKind::Read { path, pipes, .. } => {
             let pv = eval(path, env, line, ctx.blocked).map_err(|mut rf| {
                 rf.recs = vec![rec_fail(step, "read", effect_hint(stmt), Value::Null, &rf.ej, started)];
                 rf
@@ -474,7 +465,7 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 .iter()
                 .filter_map(|g| if let crate::types::Grant::ReadGlob(gg) = g { Some(gg.clone()) } else { None })
                 .collect();
-            match verbs::read(line, &p, pipe.as_ref(), &rglobs) {
+            match verbs::read(line, &p, pipes, &rglobs) {
                 Ok(v) => {
                     let mut rec = rec_ok(step, "read", effect, args, v.clone(), vec![], started);
                     rec.attempt = attempt;
@@ -559,7 +550,7 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
                 }
             }
         }
-        StmtKind::Http { method, url, body, pipe, .. } => {
+        StmtKind::Http { method, url, body, pipes, .. } => {
             let uv = eval(url, env, line, ctx.blocked).map_err(|mut rf| {
                 rf.recs = vec![rec_fail(step, "http", effect_hint(stmt), Value::Null, &rf.ej, started)];
                 rf
@@ -585,21 +576,10 @@ fn verb_one_shot(stmt: &Stmt, step: usize, env: &BTreeMap<String, Value>, ctx: &
             let budget = verb_budget(stmt, ctx, true);
             // WAL: start fsync ANTES da rede
             wal_start(jr, step, "http", &effect, &args, attempt, started, line, ctx.blocked)?;
-            match verbs::http(line, *method, &u, b.as_ref(), budget.unwrap_or(30_000)) {
-                Ok(hv) => {
-                    // pipe do http aplica-se ao campo json do retorno (SPEC ex.3)
-                    let v = match pipe.as_ref() {
-                        Some(Pipe::Path(segs)) => match &hv {
-                            Value::Map(m) => verbs::nav(m.get("json").cloned().unwrap_or(Value::Null), segs),
-                            _ => Value::Null,
-                        },
-                        Some(Pipe::Length) => match &hv {
-                            Value::Map(m) => verbs::length_value(line, m.get("json").unwrap_or(&Value::Null), &effect),
-                            _ => Value::Null,
-                        },
-                        None => hv.clone(),
-                    };
-                    let mut rec = rec_ok(step, "http", effect, args, hv, vec![], started);
+            match verbs::http(line, *method, &u, b.as_ref(), budget.unwrap_or(30_000), pipes) {
+                Ok(v) => {
+                    // verbs::http já aplicou os pipes sobre o body cru (v0.2)
+                    let mut rec = rec_ok(step, "http", effect, args, v.clone(), vec![], started);
                     rec.attempt = attempt;
                     Ok(StepVal { val: Some(v), recs: vec![rec] })
                 }

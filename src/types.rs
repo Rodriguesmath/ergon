@@ -47,6 +47,7 @@ pub enum PathSeg {
 pub enum Pipe {
     Path(Vec<PathSeg>),
     Length,
+    Json, // "| ." — parse JSON explícito (SPEC §2 notes)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,7 +107,7 @@ pub enum StmtKind {
     },
     Read {
         path: Expr,
-        pipe: Option<Pipe>,
+        pipes: Vec<Pipe>,
         guards: Vec<Guard>,
         bind: Option<String>,
     },
@@ -120,7 +121,7 @@ pub enum StmtKind {
         method: Method,
         url: Expr,
         body: Option<Expr>,
-        pipe: Option<Pipe>,
+        pipes: Vec<Pipe>,
         guards: Vec<Guard>,
         bind: Option<String>,
     },
