@@ -337,6 +337,7 @@ impl<'a> An<'a> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let mut sib: BTreeSet<String> = BTreeSet::new();
         let mut writes: Vec<Vec<(String, bool, usize)>> = Vec::new();
+        let mut reads: Vec<Vec<(String, bool, usize)>> = Vec::new();
         for br in branches {
             if !names.insert(br.name.clone()) {
                 self.err(line, "rebind", "nome de branch único", &format!("branch \"{}\" duplicada", br.name), blocked, "renomeie a branch");
@@ -361,8 +362,11 @@ impl<'a> An<'a> {
             let mut w: Vec<(String, bool, usize)> = Vec::new();
             collect_writes(&br.stmt, &mut w);
             writes.push(w);
+            let mut r: Vec<(String, bool, usize)> = Vec::new();
+            collect_reads(&br.stmt, &mut r);
+            reads.push(r);
         }
-        // conflito: escrita sobreposta entre branches irmãs (CONTRACTS 4)
+        // conflito: escrita sobreposta (write×write) OU read-after-write (write×read) entre branches irmãs (E21)
         for i in 0..writes.len() {
             for j in (i + 1)..writes.len() {
                 for (p1, v1, _) in &writes[i] {
@@ -379,6 +383,29 @@ impl<'a> An<'a> {
                                     &format!("write:{p1} e write:{p2}"),
                                     blocked,
                                     "serialize os writes (fora do parallel) ou separe os paths",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for j in 0..reads.len() {
+                if i == j {
+                    continue;
+                }
+                for (pw, vw, _) in &writes[i] {
+                    for (pr, vr, _) in &reads[j] {
+                        if (*vw || *vr) && pw == pr || (!*vw && !*vr && pw == pr) {
+                            let c = format!("write:{pw} × read:{pr} (parallel linha {line})");
+                            if !self.conflicts.contains(&c) {
+                                self.conflicts.push(c.clone());
+                                self.err(
+                                    line,
+                                    "conflict",
+                                    "branches irmãs sem read-after-write no mesmo path",
+                                    &format!("write:{pw} e read:{pr}"),
+                                    blocked,
+                                    "serialize o write antes do read (fora do parallel) ou separe os paths",
                                 );
                             }
                         }
@@ -420,6 +447,19 @@ impl<'a> An<'a> {
                 self.expr(e, defined, line, blocked);
             }
         }
+    }
+}
+
+/// reads do subtree (flatten, incl. parallels aninhados) — E21 read-after-write
+fn collect_reads(st: &Stmt, out: &mut Vec<(String, bool, usize)>) {
+    match &st.kind {
+        StmtKind::Read { path, .. } => out.push((disp(path), is_var(path), st.line)),
+        StmtKind::Parallel { branches, .. } => {
+            for b in branches {
+                collect_reads(&b.stmt, out);
+            }
+        }
+        _ => {}
     }
 }
 

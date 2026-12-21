@@ -152,6 +152,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         "dry" => cli_dry(rest),
         "resume" => cli_resume(rest),
         "journal" => cli_journal(rest),
+        "mcp" => cli_mcp(),
         "grammar" => cli_grammar(rest),
         "verbs" => {
             println!("{VERBS_DOC}");
@@ -347,11 +348,14 @@ fn cli_journal(rest: &[String]) -> i32 {
         return 3;
     }
     let mut filter_verb: Option<String> = None;
+    let mut only_failed = false;
     let mut from: usize = 0;
     let mut i = 1;
     while i < rest.len() {
         let a = &rest[i];
-        if let Some(v) = a.strip_prefix("--filter") {
+        if a == "--failed" {
+            only_failed = true;
+        } else if let Some(v) = a.strip_prefix("--filter") {
             // --filter verb=X ou --filter=verb=X
             let arg = v.strip_prefix('=').map(|x| x.to_string()).or_else(|| rest.get(i + 1).cloned());
             match arg {
@@ -407,7 +411,122 @@ fn cli_journal(rest: &[String]) -> i32 {
         if rec.step < from {
             continue;
         }
+        if only_failed {
+            let v: serde_json::Value = serde_json::from_str(&rec.result.to_json()).unwrap_or(serde_json::Value::Null);
+            let code_fail = v.get("code").and_then(|x| x.as_i64()).map_or(false, |c| c != 0);
+            let http_fail = v.get("status").and_then(|x| x.as_i64()).map_or(false, |s| s >= 400);
+            let has_err = v.get("err").map_or(false, |x| !x.is_null() && x.as_str() != Some(""));
+            if !code_fail && !http_fail && !has_err {
+                continue;
+            }
+        }
         println!("{l}");
+    }
+    0
+}
+
+/// E46: Minimal stdio MCP server (JSON-RPC 2.0) exposing a single `run(script)` tool.
+fn cli_mcp() -> i32 {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let resp = match method {
+            "initialize" => Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "ergon", "version": env!("CARGO_PKG_VERSION") }
+                }
+            })),
+            "notifications/initialized" => None,
+            "tools/list" => Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "run",
+                        "description": "Execute a closed, capability-gated ergon action script (1 line = 1 effect, WAL journal, typed return). Call `ergon verbs` / `ergon grammar` for contract.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "script": { "type": "string", "description": "Full ergon script with lang: 1 and effects: [...]" },
+                                "dry": { "type": "boolean", "description": "If true, validate and return plan JSON without side-effects" }
+                            },
+                            "required": ["script"]
+                        }
+                    }]
+                }
+            })),
+            "tools/call" => {
+                let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+                if name != "run" {
+                    Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("unknown tool: {name}") }
+                    }))
+                } else {
+                    let src = req.pointer("/params/arguments/script").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_dry = req.pointer("/params/arguments/dry").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let (text, is_err) = match crate::parse(src) {
+                        Err(ej) => (fail_json(3, &ej), true),
+                        Ok(script) => {
+                            let plan = crate::analyze(&script);
+                            if !plan.errors.is_empty() {
+                                (serde_json::to_string(&plan).unwrap_or_else(|_| "{}".into()), true)
+                            } else if is_dry {
+                                (serde_json::to_string(&plan).unwrap_or_else(|_| "{}".into()), false)
+                            } else {
+                                match reserve_run_dir(&state_dir()) {
+                                    Err(e) => {
+                                        let ej = crate::verbs::err(0, "journal", "state dir gravável", e.to_string(), "all", "verifique .ergon/");
+                                        (fail_json(3, &ej), true)
+                                    }
+                                    Ok(run_id) => {
+                                        let opts = RunOpts { approve: true, from_step: None, run_id: run_id.clone(), state_dir: state_dir() };
+                                        let r = crate::runtime::run(&script, &plan, &opts);
+                                        save_last_run(&run_id);
+                                        (r.out, r.code != 0)
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": is_err
+                        }
+                    }))
+                }
+            }
+            _ => id.as_ref().map(|_| serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            })),
+        };
+        if let Some(r) = resp {
+            if let Ok(s) = serde_json::to_string(&r) {
+                let _ = writeln!(out, "{s}");
+                let _ = out.flush();
+            }
+        }
     }
     0
 }
