@@ -856,6 +856,18 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
                 let target = if paths.len() == 1 { json!(paths[0]) } else { json!(paths) };
                 json!({ "id": id, "replace": target, "old": old_s, "new": new_s, "all": true })
             }
+            "@rn" => {
+                let mut it = arg.split_whitespace();
+                let (Some(old_s), Some(new_s), Some(files_s)) = (it.next(), it.next(), it.next()) else {
+                    return Err("@rn requires: @rn <old> <new> <p1,p2,...>".into());
+                };
+                let paths: Vec<&str> = files_s.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                if paths.is_empty() {
+                    return Err("@rn requires at least one file path".into());
+                }
+                let target = if paths.len() == 1 { json!(paths[0]) } else { json!(paths) };
+                json!({ "id": id, "replace": target, "old": old_s, "new": new_s, "all": true })
+            }
             "@r" => {
                 let mut it = arg.split_whitespace();
                 let Some(path) = it.next() else { return Err("@r requires a file path".into()) };
@@ -911,7 +923,7 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
     for line in src.lines() {
         let is_dir = matches!(
             line.split_whitespace().next(),
-            Some("@cd" | "@w" | "@s" | "@r" | "@g" | "@$" | "@!" | "@b")
+            Some("@cd" | "@w" | "@s" | "@rn" | "@r" | "@g" | "@$" | "@!" | "@b")
         );
         if is_dir {
             flush(cur_kind.take(), &mut cur_body, &mut steps, &mut prev_wave, &mut cur_wave, &mut idx)?;
@@ -926,6 +938,7 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
             let tag_static = match tag {
                 "@w" => "@w",
                 "@s" => "@s",
+                "@rn" => "@rn",
                 "@r" => "@r",
                 "@g" => "@g",
                 "@$" => "@$",
@@ -942,6 +955,9 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
 
     let mut out = json!({ "steps": steps });
     if let Some(c) = cwd {
+        if !c.is_empty() {
+            let _ = fs::create_dir_all(&c);
+        }
         out["cwd"] = json!(c);
     }
     Ok(out)
