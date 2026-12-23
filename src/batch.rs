@@ -514,4 +514,22 @@ mod tests {
         assert_eq!(code, 0, "got: {out}");
         assert_eq!(out["results"][0]["truncated"].as_bool(), Some(true));
     }
+
+    #[test]
+    fn hostile_batch_inputs_fail_cleanly() {
+        assert_eq!(execute_value(&json!("not-array-or-obj")).1, 3);
+        assert_eq!(execute_value(&json!([{"id":"a","ls":"."},{"id":"a","ls":"."}])).1, 3);
+        assert_eq!(execute_value(&json!([{"id":"a","ls":".","after":["missing"]}])).1, 3);
+        assert_eq!(execute_value(&json!([{"id":"e","cmd":[]}])).1, 2);
+        assert_eq!(execute_value(&json!([{"id":"g","grep":"x","path":"/no/such/dir"}])).1, 2);
+
+        // Ambiguous replace anchor (2 occurrences) must be rejected without mutating file
+        let tmp = std::env::temp_dir().join(format!("ergon_ambig_{}", std::process::id()));
+        fs::write(&tmp, "dup\ndup\n").unwrap();
+        let (rout, rcode) = execute_value(&json!([{"id":"r","replace":tmp.to_string_lossy(),"old":"dup","new":"ok"}]));
+        assert_eq!(rcode, 2, "got: {rout}");
+        assert!(rout["results"][0]["err"].as_str().unwrap().contains("found 2"));
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "dup\ndup\n");
+        let _ = fs::remove_file(&tmp);
+    }
 }

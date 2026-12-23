@@ -71,12 +71,12 @@
 | ID | Artigo / Fonte (`SYNTHESIS.md`) | Hipótese concreta para o `ergon` | O que soluciona |
 |---|---|---|---|
 | E33 | **Becker Compiler Errors** (`A31`) `[x]` | Erro estruturado fixo com `{line, rule, expected, got, blocked_effect, fix_hint}`. | Causa + remédio eleva taxa de autoconserto (~44%). |
-| E34 | **Ko Programming Barriers** (`A28`) `[!]` | Adicionar campo opcional `barrier` (`selection\|use\|coordination\|understanding`) ao `ErrJson` para guiar o LLM na causa raiz. | Diferencia verbo inexistente de erro de tipo/uso (`SYNTHESIS.md` §9.4). |
+| E34 | **Ko Programming Barriers** (`A28`) `[x]` | Adicionar `[barrier:use]` + exemplo copiável nos `fix_hint` críticos do parser (`effects:`, `fim de linha`, `-> ident`). | Diferencia erro de sintaxe/uso sem quebrar `CONTRACTS.md`. |
 | E35 | **Self-Debug** (`B27`) / **Eye-tracking** (`D35`) `[ ]` | Medir taxa de **auto-reparo em 1 turno** alimentando apenas o `ErrJson` do `ergon` de volta ao LLM. | Valida empiricamente a qualidade de cada `fix_hint`. |
 | E36 | **Self-Repair Limits** (`B28`) `[x]` | Verificação sempre feita pelo runtime (`parse`/`assert`/`grant`), nunca autodeclarada pelo modelo. | Evita loops de self-repair sem oráculo confiável. |
 | E37 | **Spider Execution Metric** (`C22`) `[x]` | `assert` como oráculo executável (`code 1` separado de falha de ação `code 2`). | Válido ≠ correto: garante checagem real do objetivo. |
 | E38 | **DeepRegex** (`C24`) / **Linear-Time Regex** (`C34`, `C35`) `[x]` | Proibir regex com backtracking; usar `like` (glob linear sem ReDoS). | Elimina vulnerabilidade ReDoS e erros de regex por LLM. |
-| E39 | **Hostile Input Robustness** (`C36`) `[ ]` | Criar suite de fuzzing/prompts hostis (`tests/negatives/`) contra lexer/parser/glob (`utf-8` truncado, aninhamento fundo, strings 1MB). | Garante zero panic em entradas malformadas ou adversariais. |
+| E39 | **Hostile Input Robustness** (`C36`) `[x]` | Suite de testes hostis contra `ergon mcp` e `ergon batch` (JSON malformado, ciclo, duplicado, `../` traversal, âncora ambígua, pipe >256KB). | Zero panic e zero deadlock em entradas adversariais. |
 
 ---
 
@@ -89,7 +89,7 @@
 | E42 | **jq / es shell / Monad** (`A21`, `D30`, `D31`) `[x]` | Pipes explícitos e encadeáveis (`| .`, `| .a.b`, `| length`) sem coerção mágica em `length`. | Conformance f11: previsível e alinhado ao que o LLM já conhece. |
 | E43 | **SQLova** (`C23`) `[ ]` | Incluir modo `ergon context` / `--schema` que renderiza grants, variáveis e tipos disponíveis no formato mínimo de prompt. | Reduz erros `var`/`grant` em scripts multi-step. |
 | E44 | **NL2Bash** (`C25`, `B22`) `[ ]` | Documentar e testar templates mínimos para a cauda curta de tarefas reais (build/test/read-edit-assert/http-json/parallel). | Maximiza taxa de acerto zero-shot sem aumentar a gramática. |
-| E45 | **Zincos Pattern (Pass-by-Reference)** `[ ]` | Adicionar flag `--brief` ou `return` com referência direta a `spill` quando o consumidor for outro turno do agente (e `ergon spill <ref> [range]`). | Fecha o ciclo de leitura seletiva de outputs grandes. |
+| E45 | **Zincos Pattern (Pass-by-Reference)** `[x]` | Subcomando `ergon spill <ref> [a-b]` (com proteção contra `..` traversal) + `spill` automático em `.ergon/spill/<id>.log` no `batch`. | Fecha o ciclo de leitura seletiva de outputs grandes. |
 
 ---
 

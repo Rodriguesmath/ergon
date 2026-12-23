@@ -6,6 +6,7 @@ const USAGE: &str = "\
 uso: ergon <comando> [args]
   run <file> [-y]                    executa (gate interativo no plano; -y aprova)
   batch                              executa array JSON de passos via stdin em paralelo (zero DSL)
+  spill <ref> [a-b]                  lê fatia de arquivo spill em .ergon/spill/ (pass-by-ref)
   dry <file>                         plano JSON sem executar
   resume <file> --from N [-y]        re-executa do passo N (journal/checkpoint da última run)
   journal <run-id> [--filter verb=X] [--from N]   registros JSONL da run
@@ -154,6 +155,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         "resume" => cli_resume(rest),
         "journal" => cli_journal(rest),
         "batch" => cli_batch(),
+        "spill" => cli_spill(rest),
         "mcp" => cli_mcp(),
         "grammar" => cli_grammar(rest),
         "verbs" => {
@@ -448,89 +450,139 @@ fn cli_journal(rest: &[String]) -> i32 {
     0
 }
 
-/// E46: Minimal stdio MCP server (JSON-RPC 2.0) exposing a single `run(script)` tool.
-fn cli_mcp() -> i32 {
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+/// E45: Read a slice of a spill file under `.ergon/spill/` (pass-by-reference).
+/// Rejects path traversal (`..`).
+fn cli_spill(rest: &[String]) -> i32 {
+    let Some(ref_name) = rest.first() else {
+        eprintln!("uso: ergon spill <ref> [a-b]");
+        return 3;
+    };
+    if ref_name.contains("..") || ref_name.starts_with('/') {
+        eprintln!("{}", serde_json::json!({ "ok": false, "err": "invalid spill ref (no '..' or absolute path)" }));
+        return 3;
+    }
+    let p = if ref_name.starts_with(".ergon/") {
+        std::path::PathBuf::from(ref_name)
+    } else {
+        state_dir().join("spill").join(ref_name)
+    };
+    let content = match std::fs::read_to_string(&p) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", serde_json::json!({ "ok": false, "err": format!("spill read {}: {e}", p.display()) }));
+            return 2;
         }
-        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let resp = match method {
-            "initialize" => Some(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "ergon", "version": env!("CARGO_PKG_VERSION") }
-                }
-            })),
-            "notifications/initialized" => None,
-            "tools/list" => Some(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "ergon_batch",
-                            "description": "Zero-DSL parallel batch/DAG executor. Accepts steps array with in-process `read`, `grep`, `ls`, atomic `replace`, and direct `cmd` (optional `after` deps, `timeout_ms`, `spill`). Prefer this to collapse N tool calls into 1 turn.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "cwd": { "type": "string" },
-                                    "spill": { "type": "boolean", "default": true },
-                                    "steps": { "type": "array", "items": { "type": "object" } }
-                                },
-                                "required": ["steps"]
-                            }
-                        },
-                        {
-                            "name": "run",
-                            "description": "Execute a closed, capability-gated ergon action script (1 line = 1 effect, WAL journal, typed return). Call `ergon verbs` / `ergon grammar` for contract.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "script": { "type": "string", "description": "Full ergon script with lang: 1 and effects: [...]" },
-                                    "dry": { "type": "boolean", "description": "If true, validate and return plan JSON without side-effects" }
-                                },
-                                "required": ["script"]
-                            }
+    };
+    let range = rest.get(1).map(String::as_str).unwrap_or("1-60");
+    let (a, b) = range.split_once('-').map(|(x, y)| {
+        (x.trim().parse::<usize>().unwrap_or(1).max(1), y.trim().parse::<usize>().unwrap_or(usize::MAX))
+    }).unwrap_or((1, 60));
+    let lines: Vec<String> = content.lines().enumerate()
+        .filter(|(i, _)| i + 1 >= a && i + 1 <= b)
+        .map(|(i, l)| format!("{}:{}", i + 1, l))
+        .collect();
+    println!("{}", lines.join("\n"));
+    0
+}
+
+fn mcp_err(id: serde_json::Value, code: i32, msg: &str) -> serde_json::Value {
+    serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
+}
+
+/// E46 (hardened): Handle one MCP JSON-RPC 2.0 request line.
+pub fn mcp_handle_line(line: &str) -> Option<String> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let req: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return serde_json::to_string(&mcp_err(serde_json::Value::Null, -32700, &format!("Parse error: {e}"))).ok(),
+    };
+    if !req.is_object() {
+        return serde_json::to_string(&mcp_err(serde_json::Value::Null, -32600, "Invalid Request: expected object")).ok();
+    }
+    let id = match req.get("id") {
+        None => return None, // notification
+        Some(v) if v.is_string() || v.is_number() || v.is_null() => v.clone(),
+        Some(_) => return serde_json::to_string(&mcp_err(serde_json::Value::Null, -32600, "Invalid Request: bad id")).ok(),
+    };
+    let Some(method) = req.get("method").and_then(|m| m.as_str()) else {
+        return serde_json::to_string(&mcp_err(id, -32600, "Invalid Request: missing method")).ok();
+    };
+    let resp = match method {
+        "initialize" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "ergon", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+        "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "ergon_batch",
+                        "description": "Parallel DAG batch: read, grep, ls, atomic replace, cmd (+after, timeout_ms, spill).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "cwd": { "type": "string" },
+                                "spill": { "type": "boolean", "default": true },
+                                "steps": { "type": "array", "items": { "type": "object" } }
+                            },
+                            "required": ["steps"]
                         }
-                    ]
-                }
-            })),
-            "tools/call" => {
-                let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
-                if name == "ergon_batch" {
-                    let args = req.pointer("/params/arguments").cloned().unwrap_or(serde_json::json!({}));
+                    },
+                    {
+                        "name": "run",
+                        "description": "Execute capability-gated ergon script (1 line=1 effect, journal, typed return).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "script": { "type": "string" },
+                                "dry": { "type": "boolean" }
+                            },
+                            "required": ["script"]
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let Some(params) = req.get("params").and_then(|v| v.as_object()) else {
+                return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: expected object")).ok();
+            };
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: missing tool name")).ok();
+            };
+            let args = match params.get("arguments") {
+                None | Some(serde_json::Value::Null) => serde_json::json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: arguments must be object")).ok(),
+            };
+            match name {
+                "ergon_batch" => {
+                    if args.get("steps").and_then(|v| v.as_array()).is_none() {
+                        return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: steps array required")).ok();
+                    }
                     let (out_v, code) = crate::batch::execute_value(&args);
                     let text = serde_json::to_string(&out_v).unwrap_or_else(|_| "{}".into());
-                    Some(serde_json::json!({
+                    serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": code != 0
-                        }
-                    }))
-                } else if name != "run" {
-                    Some(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": format!("unknown tool: {name}") }
-                    }))
-                } else {
-                    let src = req.pointer("/params/arguments/script").and_then(|v| v.as_str()).unwrap_or("");
-                    let is_dry = req.pointer("/params/arguments/dry").and_then(|v| v.as_bool()).unwrap_or(false);
+                        "result": { "content": [{ "type": "text", "text": text }], "isError": code != 0 }
+                    })
+                }
+                "run" => {
+                    let Some(src) = args.get("script").and_then(|v| v.as_str()) else {
+                        return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: script string required")).ok();
+                    };
+                    let is_dry = args.get("dry").and_then(|v| v.as_bool()).unwrap_or(false);
                     let (text, is_err) = match crate::parse(src) {
                         Err(ej) => (fail_json(3, &ej), true),
                         Ok(script) => {
@@ -555,30 +607,56 @@ fn cli_mcp() -> i32 {
                             }
                         }
                     };
-                    Some(serde_json::json!({
+                    serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": is_err
-                        }
-                    }))
+                        "result": { "content": [{ "type": "text", "text": text }], "isError": is_err }
+                    })
                 }
+                other => return serde_json::to_string(&mcp_err(id, -32602, &format!("unknown tool: {other}"))).ok(),
             }
-            _ => id.as_ref().map(|_| serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {method}") }
-            })),
-        };
-        if let Some(r) = resp {
-            if let Ok(s) = serde_json::to_string(&r) {
-                let _ = writeln!(out, "{s}");
-                let _ = out.flush();
-            }
+        }
+        _ => mcp_err(id, -32601, &format!("method not found: {method}")),
+    };
+    serde_json::to_string(&resp).ok()
+}
+
+/// E46: Minimal stdio MCP server (JSON-RPC 2.0) exposing `ergon_batch` and `run`.
+fn cli_mcp() -> i32 {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if let Some(resp) = mcp_handle_line(&line) {
+            let _ = writeln!(out, "{resp}");
+            let _ = out.flush();
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_hardened_jsonrpc_and_hostile_inputs() {
+        assert!(mcp_handle_line("   ").is_none());
+        assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(mcp_handle_line("{broken").unwrap().contains("-32700"));
+        assert!(mcp_handle_line("[1,2,3]").unwrap().contains("-32600"));
+        assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap().contains("\"result\":{}"));
+        assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"bogus"}"#).unwrap().contains("-32601"));
+        assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ergon_batch","arguments":{}}}"#).unwrap().contains("-32602"));
+        assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"script":123}}}"#).unwrap().contains("-32602"));
+        let list = mcp_handle_line(r#"{"jsonrpc":"2.0","id":"l","method":"tools/list"}"#).unwrap();
+        assert!(list.contains("ergon_batch") && list.contains("\"name\":\"run\""));
+        // Traversal rejected
+        assert_eq!(cli_spill(&["../secret".to_string()]), 3);
+        assert_eq!(cli_spill(&["/etc/passwd".to_string()]), 3);
+    }
 }
 
 fn cli_batch() -> i32 {

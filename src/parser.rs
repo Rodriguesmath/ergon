@@ -356,9 +356,9 @@ impl P {
                         | Some(Tok { kind: TokKind::Num { raw: r, .. }, .. })
                         | Some(Tok { kind: TokKind::Dur { raw: r, .. }, .. }) => (w, Some(r)),
                         Some(t2) => {
-                            return Err(perr(t2.line, "alvo do efeito", &got(&t2.kind), "ex.: exec:cargo*"))
+                            return Err(perr(t2.line, "alvo do efeito", &got(&t2.kind), "[barrier:use] ex.: effects: [exec:cargo* read:* write:src/*]"))
                         }
-                        None => return Err(perr(l, "alvo do efeito", "EOF", "ex.: exec:cargo*")),
+                        None => return Err(perr(l, "alvo do efeito", "EOF", "[barrier:use] ex.: effects: [exec:cargo* read:*]")),
                     }
                 } else {
                     (w, None)
@@ -667,7 +667,7 @@ impl P {
                 self.bump();
                 Ok(())
             }
-            Some((k, l)) => Err(perr(l, "fim de linha", &got(&k), "1 statement por linha; guards antes do -> bind")),
+            Some((k, l)) => Err(perr(l, "fim de linha", &got(&k), "[barrier:use] 1 statement por linha; ex.: exec \"git\" \"status\" -> s")),
         }
     }
 
@@ -753,9 +753,9 @@ impl P {
                 l,
                 &format!("-> ident (bind obrigatório em {quem}"),
                 &got(&k),
-                &format!("{quem} perde o valor; adicione -> var"),
+                &format!("[barrier:use] {quem} perde o valor; ex.: read \"Cargo.toml\" -> var"),
             )),
-            None => Err(perr(self.last_line(), &format!("-> ident (bind obrigatório em {quem}"), "EOF", &format!("adicione -> var"))),
+            None => Err(perr(self.last_line(), &format!("-> ident (bind obrigatório em {quem}"), "EOF", "[barrier:use] adicione -> var; ex.: read \"Cargo.toml\" -> var")),
         }
     }
 
