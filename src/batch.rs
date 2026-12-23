@@ -835,7 +835,9 @@ fn exec_brief(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: u64, spill_
 
 fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
     let cwd = step.cwd.as_deref();
-    if step.raw.get("read").is_some() {
+    if step.raw.get("page").is_some() {
+        exec_page(&step.raw, &step.id, spill_dir, cfg)
+    } else if step.raw.get("read").is_some() {
         exec_read(&step.raw, cwd, &step.id, spill_dir, cfg)
     } else if step.raw.get("grep").is_some() {
         exec_grep(&step.raw, cwd, &step.id, spill_dir, cfg)
@@ -849,8 +851,6 @@ fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
         exec_replace(&step.raw, cwd, &step.id)
     } else if step.raw.get("brief").is_some() {
         exec_brief(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
-    } else if step.raw.get("page").is_some() {
-        exec_page(&step.raw, &step.id, spill_dir, cfg)
     } else {
         exec_cmd(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
     }
