@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -89,6 +89,29 @@ fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>, cfg: Cfg) -
     (out, true, spill_path)
 }
 
+fn contains_ci_ascii(hay: &str, needle_low: &[u8]) -> bool {
+    let hb = hay.as_bytes();
+    let n = needle_low.len();
+    if n == 0 {
+        return true;
+    }
+    if n > hb.len() {
+        return false;
+    }
+    hb.windows(n).any(|w| w.iter().zip(needle_low).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+fn finish_res(id: &str, ok: bool, out: String, tr: bool, sp: Option<String>) -> Value {
+    let mut v = json!({ "id": id, "ok": ok, "out": out });
+    if tr {
+        v["truncated"] = json!(true);
+    }
+    if let Some(s) = sp {
+        v["spill"] = json!(s);
+    }
+    v
+}
+
 fn parse_line_range(spec: &str) -> (usize, usize) {
     let s = spec.trim();
     if let Some((a_s, b_s)) = s.split_once('-') {
@@ -128,11 +151,7 @@ fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
                 content
             };
             let (out, tr, sp) = truncate_or_spill(id, &sliced, spill_dir, cfg);
-            let mut v = json!({ "id": id, "ok": true, "out": out, "truncated": tr });
-            if let Some(s) = sp {
-                v["spill"] = json!(s);
-            }
-            v
+            finish_res(id, true, out, tr, sp)
         }
         Err(e) => json!({ "id": id, "ok": false, "err": e.to_string() }),
     }
@@ -245,21 +264,25 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
     } else {
         return json!({ "id": id, "ok": false, "err": format!("path not found: {}", target.display()) });
     }
-    let needle = if ci { pat.to_ascii_lowercase() } else { pat.to_string() };
+    let needle_low: Vec<u8> = if ci { pat.bytes().map(|b| b.to_ascii_lowercase()).collect() } else { Vec::new() };
     let mut hits = Vec::new();
     let mut total_hits = 0usize;
     for fp in files {
+        // Perf: skip >1MB files via stat() BEFORE reading into RAM.
+        if fs::metadata(&fp).map(|m| m.len() > 1_048_576).unwrap_or(true) {
+            continue;
+        }
         let Ok(bytes) = fs::read(&fp) else { continue };
-        if bytes.len() > 1_048_576 || bytes.iter().take(512).any(|&b| b == 0) {
+        if bytes.iter().take(512).any(|&b| b == 0) {
             continue;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else { continue };
         let disp = fp.strip_prefix(&base).unwrap_or(&fp).to_string_lossy().replace('\\', "/");
         for (i, line) in text.lines().enumerate() {
             let matched = if ci {
-                line.to_ascii_lowercase().contains(&needle)
+                contains_ci_ascii(line, &needle_low)
             } else {
-                line.contains(&needle)
+                line.contains(pat)
             };
             if matched {
                 total_hits += 1;
@@ -271,10 +294,8 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
     }
     let body = hits.join("\n");
     let (out, tr, sp) = truncate_or_spill(id, &body, spill_dir, cfg);
-    let mut v = json!({ "id": id, "ok": true, "hits": total_hits, "out": out, "truncated": tr });
-    if let Some(s) = sp {
-        v["spill"] = json!(s);
-    }
+    let mut v = finish_res(id, true, out, tr, sp);
+    v["hits"] = json!(total_hits);
     v
 }
 
@@ -301,7 +322,7 @@ fn exec_ls(step: &Value, cwd: Option<&str>, id: &str) -> Value {
     items.sort();
     let tr = items.len() > limit;
     items.truncate(limit);
-    json!({ "id": id, "ok": true, "out": items.join("\n"), "truncated": tr })
+    finish_res(id, true, items.join("\n"), tr, None)
 }
 
 fn exec_replace(step: &Value, cwd: Option<&str>, id: &str) -> Value {
@@ -391,19 +412,11 @@ fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: u64, spill_di
         return json!({ "id": id, "ok": false, "timeout": true, "err": format!("timeout after {timeout_ms}ms") });
     }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let (out, tr, sp) = truncate_or_spill(id, &String::from_utf8_lossy(&out_b), spill_dir, cfg);
     let err_raw = String::from_utf8_lossy(&err_b).trim().to_string();
-    let mut v = json!({
-        "id": id,
-        "ok": code == 0,
-        "code": code,
-        "ms": (ms * 10.0).round() / 10.0,
-        "out": out,
-        "truncated": tr || out_cap || err_cap
-    });
-    if let Some(s) = sp {
-        v["spill"] = json!(s);
+    let mut v = finish_res(id, code == 0, out, tr || out_cap || err_cap, sp);
+    if code != 0 {
+        v["code"] = json!(code);
     }
     if !err_raw.is_empty() {
         let (er, _, _) = truncate_or_spill(&format!("{id}_err"), &err_raw, spill_dir, cfg);
