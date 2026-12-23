@@ -175,16 +175,42 @@ fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>, cfg: Cfg) -
     (out, true, spill_path)
 }
 
-fn contains_ci_ascii(hay: &str, needle_low: &[u8]) -> bool {
-    let hb = hay.as_bytes();
+fn find_ci_bytes(hay: &[u8], needle_low: &[u8]) -> Option<usize> {
     let n = needle_low.len();
     if n == 0 {
-        return true;
+        return Some(0);
     }
-    if n > hb.len() {
-        return false;
+    if n > hay.len() {
+        return None;
     }
-    hb.windows(n).any(|w| w.iter().zip(needle_low).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    let f0 = needle_low[0];
+    let f0_up = f0.to_ascii_uppercase();
+    let end = hay.len() - n;
+    let mut i = 0;
+    if f0 == f0_up {
+        while i <= end {
+            let b = hay[i];
+            if b == f0 && hay[i + 1..i + n].iter().zip(&needle_low[1..]).all(|(&a, &c)| a.to_ascii_lowercase() == c) {
+                return Some(i);
+            }
+            i += 1;
+        }
+    } else {
+        while i <= end {
+            let b = hay[i];
+            if (b == f0 || b == f0_up)
+                && hay[i + 1..i + n].iter().zip(&needle_low[1..]).all(|(&a, &c)| a.to_ascii_lowercase() == c)
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn contains_ci_ascii(hay: &str, needle_low: &[u8]) -> bool {
+    find_ci_bytes(hay.as_bytes(), needle_low).is_some()
 }
 
 fn finish_res(id: &str, ok: bool, out: String, tr: bool, sp: Option<String>) -> Value {
@@ -357,6 +383,15 @@ fn grep_slice(
     let mut matched_blocks = 0usize;
     for fp in files {
         let Some(text) = read_cached_text(fp) else { continue };
+        // L1/L2 cache fast-reject: scan contiguous &[u8] once before splitting into lines.
+        let has_hit = if ci {
+            find_ci_bytes(text.as_bytes(), needle_low).is_some()
+        } else {
+            text.contains(pat)
+        };
+        if !has_hit {
+            continue;
+        }
         let disp = fp.strip_prefix(base).unwrap_or(fp).to_string_lossy().replace('\\', "/");
         if ctx == 0 && !count_only {
             for (i, line) in text.lines().enumerate() {
