@@ -25,6 +25,7 @@ struct Step {
     id: String,
     cwd: Option<String>,
     after: Vec<String>,
+    allow_fail: bool,
     timeout_ms: u64,
     raw: Value,
 }
@@ -199,8 +200,18 @@ fn exec_write(step: &Value, cwd: Option<&str>, id: &str) -> Value {
     if rel.is_empty() {
         return json!({ "id": id, "ok": false, "err": "empty write path" });
     }
-    let Some(body) = step.get("content").and_then(Value::as_str) else {
-        return json!({ "id": id, "ok": false, "err": "write requires 'content' string" });
+    let body_owned: String;
+    let body = match step.get("content") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(arr)) => {
+            let lines: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if lines.len() != arr.len() {
+                return json!({ "id": id, "ok": false, "err": "write 'content' array must contain strings" });
+            }
+            body_owned = format!("{}\n", lines.join("\n"));
+            &body_owned
+        }
+        _ => return json!({ "id": id, "ok": false, "err": "write requires 'content' string or string array" }),
     };
     let append = step.get("append").and_then(Value::as_bool).unwrap_or(false);
     let p = match cwd {
@@ -394,7 +405,6 @@ fn exec_ls(step: &Value, cwd: Option<&str>, id: &str) -> Value {
 }
 
 fn exec_replace(step: &Value, cwd: Option<&str>, id: &str) -> Value {
-    let rel = step.get("replace").and_then(Value::as_str).unwrap_or("");
     let Some(old_s) = step.get("old").and_then(Value::as_str) else {
         return json!({ "id": id, "ok": false, "err": "replace requires 'old' string" });
     };
@@ -408,22 +418,52 @@ fn exec_replace(step: &Value, cwd: Option<&str>, id: &str) -> Value {
         return json!({ "id": id, "ok": false, "err": "no-op replace ('old' == 'new')" });
     }
     let replace_all = step.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let p = match cwd {
-        Some(c) => Path::new(c).join(rel),
-        None => PathBuf::from(rel),
+    let paths: Vec<&str> = match step.get("replace") {
+        Some(Value::String(s)) if !s.is_empty() => vec![s.as_str()],
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let mut v = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str().filter(|x| !x.is_empty()) else {
+                    return json!({ "id": id, "ok": false, "err": "replace array must contain non-empty paths" });
+                };
+                v.push(s);
+            }
+            v
+        }
+        _ => return json!({ "id": id, "ok": false, "err": "replace requires non-empty path or array of paths" }),
     };
-    let content = match fs::read_to_string(&p) {
-        Ok(c) => c,
-        Err(e) => return json!({ "id": id, "ok": false, "err": e.to_string() }),
-    };
-    let count = content.matches(old_s).count();
-    if count == 0 || (!replace_all && count != 1) {
-        return json!({ "id": id, "ok": false, "err": format!("anchor must match exactly once (found {count})") });
+    let multi = paths.len() > 1;
+    let mut total_replaced = 0usize;
+    let mut total_bytes = 0usize;
+    let mut summary = Vec::with_capacity(paths.len());
+    for rel in &paths {
+        let p = match cwd {
+            Some(c) => Path::new(c).join(rel),
+            None => PathBuf::from(rel),
+        };
+        let content = match fs::read_to_string(&p) {
+            Ok(c) => c,
+            Err(e) => return json!({ "id": id, "ok": false, "err": format!("{rel}: {e}") }),
+        };
+        let count = content.matches(old_s).count();
+        if count == 0 || (!replace_all && count != 1) {
+            return json!({ "id": id, "ok": false, "err": format!("{rel}: anchor must match exactly once (found {count})") });
+        }
+        let updated = if replace_all { content.replace(old_s, new_s) } else { content.replacen(old_s, new_s, 1) };
+        if let Err(e) = atomic_write_file(&p, &updated) {
+            return json!({ "id": id, "ok": false, "err": format!("{rel}: {e}") });
+        }
+        let n = if replace_all { count } else { 1 };
+        total_replaced += n;
+        total_bytes += updated.len();
+        if multi {
+            summary.push(format!("{rel}: {n}"));
+        }
     }
-    let updated = if replace_all { content.replace(old_s, new_s) } else { content.replacen(old_s, new_s, 1) };
-    match atomic_write_file(&p, &updated) {
-        Ok(()) => json!({ "id": id, "ok": true, "path": rel, "replaced": if replace_all { count } else { 1 }, "bytes": updated.len() }),
-        Err(e) => json!({ "id": id, "ok": false, "err": e }),
+    if multi {
+        json!({ "id": id, "ok": true, "path": format!("{} files", paths.len()), "replaced": total_replaced, "bytes": total_bytes, "out": summary.join(", ") })
+    } else {
+        json!({ "id": id, "ok": true, "path": paths[0], "replaced": total_replaced, "bytes": total_bytes })
     }
 }
 
@@ -493,6 +533,17 @@ fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: u64, spill_di
     v
 }
 
+fn exec_brief(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: u64, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
+    let q = step.get("brief").and_then(Value::as_str).unwrap_or("").trim();
+    if q.is_empty() {
+        return json!({ "id": id, "ok": false, "err": "empty brief query" });
+    }
+    let n = step.get("n").and_then(Value::as_u64).unwrap_or(3).clamp(1, 20);
+    let b = step.get("b").and_then(Value::as_u64).unwrap_or(1500).clamp(200, 16_000);
+    let synth = json!({ "cmd": ["zincos", "brief", q, "-n", n.to_string(), "-b", b.to_string()] });
+    exec_cmd(&synth, cwd, id, timeout_ms, spill_dir, cfg)
+}
+
 fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
     let cwd = step.cwd.as_deref();
     if step.raw.get("read").is_some() {
@@ -507,6 +558,8 @@ fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
         exec_write(&step.raw, cwd, &step.id)
     } else if step.raw.get("replace").is_some() {
         exec_replace(&step.raw, cwd, &step.id)
+    } else if step.raw.get("brief").is_some() {
+        exec_brief(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
     } else {
         exec_cmd(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
     }
@@ -541,9 +594,11 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let allow_fail = raw.get("allow_fail").and_then(Value::as_bool).unwrap_or(false);
         let timeout_ms = raw.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).clamp(10, 600_000);
-        steps.push(Step { id, cwd, after, timeout_ms, raw });
+        steps.push(Step { id, cwd, after, allow_fail, timeout_ms, raw });
     }
+    let allow_fail_ids: HashSet<String> = steps.iter().filter(|s| s.allow_fail).map(|s| s.id.clone()).collect();
     for st in &steps {
         for dep in &st.after {
             if !ids.contains(dep) {
@@ -581,7 +636,9 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
         for idx in pending {
             let st = &steps[idx];
             if st.after.iter().all(|d| done.contains_key(d)) {
-                let dep_failed = st.after.iter().any(|d| done[d].get("ok").and_then(Value::as_bool) != Some(true));
+                let dep_failed = st.after.iter().any(|d| {
+                    !allow_fail_ids.contains(d) && done[d].get("ok").and_then(Value::as_bool) != Some(true)
+                });
                 if dep_failed {
                     skipped.push(idx);
                 } else {
@@ -617,7 +674,7 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
             });
             for batch in wave_out {
                 for (id, v) in batch {
-                    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                    if v.get("ok").and_then(Value::as_bool) != Some(true) && !allow_fail_ids.contains(&id) {
                         any_failed = true;
                     }
                     done.insert(id, v);
@@ -631,7 +688,10 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
         .iter()
         .map(|st| done.remove(&st.id).unwrap_or_else(|| json!({ "id": st.id, "ok": false, "err": "missing result" })))
         .collect();
-    let all_ok = ordered.iter().all(|v| v.get("ok").and_then(Value::as_bool) == Some(true));
+    let all_ok = ordered.iter().all(|v| {
+        v.get("ok").and_then(Value::as_bool) == Some(true)
+            || v.get("id").and_then(Value::as_str).is_some_and(|id| allow_fail_ids.contains(id))
+    });
     (json!({ "ok": all_ok, "results": ordered }), if all_ok { 0 } else { 2 })
 }
 
@@ -726,7 +786,11 @@ mod tests {
                 { "id": "noex", "exists": "src/missing.txt" },
                 { "id": "gctx", "grep": "gamma", "path": "src/b.txt", "ctx": 1 },
                 { "id": "gcnt", "grep": "line", "path": "src/a.txt", "count": true },
-                { "id": "lsext", "ls": "src", "ext": "txt", "count": true, "after": ["wr"] }
+                { "id": "lsext", "ls": "src", "ext": "txt", "count": true, "after": ["wr"] },
+                { "id": "warr", "write": "src/arr.txt", "content": ["old_tok", "keep"], "after": ["lsext"] },
+                { "id": "mrep", "replace": ["src/new.txt", "src/arr.txt"], "old": "o", "new": "O", "all": true, "after": ["warr"] },
+                { "id": "af", "cmd": ["false"], "allow_fail": true },
+                { "id": "af_next", "exists": "src/arr.txt", "after": ["af", "warr"] }
             ]
         });
         let (out, code) = execute_value(&payload);
@@ -744,6 +808,9 @@ mod tests {
         assert!(res[10]["out"].as_str().unwrap().contains(">2:gamma"));
         assert_eq!(res[11]["hits"].as_u64(), Some(60));
         assert_eq!(res[12]["count"].as_u64(), Some(3));
+        assert_eq!(res[14]["replaced"].as_u64(), Some(3));
+        assert_eq!(res[15]["ok"].as_bool(), Some(false));
+        assert_eq!(res[16]["exists"].as_bool(), Some(true));
         let _ = fs::remove_dir_all(&tmp);
     }
 

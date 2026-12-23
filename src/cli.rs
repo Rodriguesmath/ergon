@@ -541,7 +541,7 @@ pub fn mcp_handle_line(line: &str) -> Option<String> {
                 "tools": [
                     {
                         "name": "ergon_batch",
-                        "description": "Parallel DAG batch: read, grep, ls, atomic replace, cmd (+after, timeout_ms, spill).",
+                        "description": "Parallel DAG batch: read, grep(+ctx/count), ls(+ext/count), write(str/lines[]), replace(path/paths[], all), brief(zincos), cmd (+after, allow_fail, timeout_ms, spill, format=text).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
