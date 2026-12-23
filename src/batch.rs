@@ -13,13 +13,98 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 const DEFAULT_MAX_LINES: usize = 40;
 const DEFAULT_MAX_BYTES: usize = 3000;
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_PIPE_CAPTURE: usize = 4 * 1024 * 1024; // 4 MB cap in RAM; drain remainder safely
 const MAX_GREP_FILES: usize = 2000;
+const MAX_RAM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MB hard cap for in-RAM file cache
+
+struct RamCache {
+    bytes: usize,
+    files: HashMap<PathBuf, (u64, Option<SystemTime>, Arc<str>)>,
+    dirs: HashMap<PathBuf, (Option<SystemTime>, Arc<Vec<PathBuf>>)>,
+}
+
+fn ram_cache() -> &'static Mutex<RamCache> {
+    static CACHE: OnceLock<Mutex<RamCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(RamCache {
+            bytes: 0,
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+        })
+    })
+}
+
+fn invalidate_cached_file(p: &Path) {
+    if let Ok(mut c) = ram_cache().lock() {
+        if let Some((_, _, old)) = c.files.remove(p) {
+            c.bytes = c.bytes.saturating_sub(old.len());
+        }
+        if let Some(parent) = p.parent() {
+            c.dirs.remove(parent);
+        }
+    }
+}
+
+fn read_cached_text(fp: &Path) -> Option<Arc<str>> {
+    let meta = fs::metadata(fp).ok()?;
+    let len = meta.len();
+    if len > 1_048_576 {
+        return None;
+    }
+    let mtime = meta.modified().ok();
+    if let Ok(c) = ram_cache().lock() {
+        if let Some((clen, cmtime, text)) = c.files.get(fp) {
+            if *clen == len && *cmtime == mtime {
+                return Some(Arc::clone(text));
+            }
+        }
+    }
+    let bytes = fs::read(fp).ok()?;
+    if bytes.iter().take(512).any(|&b| b == 0) {
+        return None;
+    }
+    let s = String::from_utf8(bytes).ok()?;
+    let arc: Arc<str> = Arc::from(s);
+    if let Ok(mut c) = ram_cache().lock() {
+        if c.bytes + arc.len() > MAX_RAM_CACHE_BYTES {
+            c.files.clear();
+            c.bytes = 0;
+        }
+        if let Some((_, _, old)) = c.files.insert(fp.to_path_buf(), (len, mtime, Arc::clone(&arc))) {
+            c.bytes = c.bytes.saturating_sub(old.len());
+        }
+        c.bytes += arc.len();
+    }
+    Some(arc)
+}
+
+fn collect_files_cached(target: &Path) -> Arc<Vec<PathBuf>> {
+    let mtime = fs::metadata(target).ok().and_then(|m| m.modified().ok());
+    if let Ok(c) = ram_cache().lock() {
+        if let Some((cmtime, list)) = c.dirs.get(target) {
+            if *cmtime == mtime {
+                return Arc::clone(list);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect_files(target, &mut files, MAX_GREP_FILES);
+    files.sort();
+    let arc = Arc::new(files);
+    if let Ok(mut c) = ram_cache().lock() {
+        if c.dirs.len() >= 256 {
+            c.dirs.clear();
+        }
+        c.dirs.insert(target.to_path_buf(), (mtime, Arc::clone(&arc)));
+    }
+    arc
+}
 
 struct Step {
     id: String,
@@ -137,7 +222,10 @@ fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
         Some(c) => Path::new(c).join(path_s),
         None => PathBuf::from(path_s),
     };
-    match fs::read_to_string(&p) {
+    let loaded = read_cached_text(&p)
+        .ok_or_else(|| ())
+        .or_else(|()| fs::read_to_string(&p).map(Arc::from));
+    match loaded {
         Ok(content) => {
             let sliced = if let Some(lr) = step.get("lines").and_then(Value::as_str) {
                 let (a, b) = parse_line_range(lr);
@@ -149,7 +237,7 @@ fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
                     .collect::<Vec<_>>()
                     .join("\n")
             } else {
-                content
+                content.to_string()
             };
             let (out, tr, sp) = truncate_or_spill(id, &sliced, spill_dir, cfg);
             finish_res(id, true, out, tr, sp)
@@ -192,6 +280,7 @@ fn atomic_write_file(p: &Path, content: &str) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("rename: {e}"));
     }
+    invalidate_cached_file(p);
     Ok(())
 }
 
@@ -253,48 +342,25 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, max: usize) {
     }
 }
 
-fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
-    let pat = step.get("grep").and_then(Value::as_str).unwrap_or("");
-    if pat.is_empty() {
-        return json!({ "id": id, "ok": false, "err": "empty grep pattern" });
-    }
-    let ci = step.get("ci").and_then(Value::as_bool).unwrap_or(true);
-    let limit = step.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
-    let ctx = step.get("ctx").and_then(Value::as_u64).unwrap_or(0).min(50) as usize;
-    let count_only = step.get("count").and_then(Value::as_bool).unwrap_or(false);
-    let rel_root = step.get("path").and_then(Value::as_str).unwrap_or(".");
-    let base = match cwd {
-        Some(c) => Path::new(c).to_path_buf(),
-        None => PathBuf::from("."),
-    };
-    let target = base.join(rel_root);
-    let mut files = Vec::new();
-    if target.is_file() {
-        files.push(target);
-    } else if target.is_dir() {
-        collect_files(&target, &mut files, MAX_GREP_FILES);
-        files.sort();
-    } else {
-        return json!({ "id": id, "ok": false, "err": format!("path not found: {}", target.display()) });
-    }
-    let needle_low: Vec<u8> = if ci { pat.bytes().map(|b| b.to_ascii_lowercase()).collect() } else { Vec::new() };
+fn grep_slice(
+    files: &[PathBuf],
+    base: &Path,
+    pat: &str,
+    needle_low: &[u8],
+    ci: bool,
+    ctx: usize,
+    count_only: bool,
+    limit: usize,
+) -> (usize, Vec<String>) {
     let mut hits = Vec::new();
     let mut total_hits = 0usize;
     let mut matched_blocks = 0usize;
     for fp in files {
-        // Perf: skip >1MB files via stat() BEFORE reading into RAM.
-        if fs::metadata(&fp).map(|m| m.len() > 1_048_576).unwrap_or(true) {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&fp) else { continue };
-        if bytes.iter().take(512).any(|&b| b == 0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        let disp = fp.strip_prefix(&base).unwrap_or(&fp).to_string_lossy().replace('\\', "/");
+        let Some(text) = read_cached_text(fp) else { continue };
+        let disp = fp.strip_prefix(base).unwrap_or(fp).to_string_lossy().replace('\\', "/");
         if ctx == 0 && !count_only {
             for (i, line) in text.lines().enumerate() {
-                let matched = if ci { contains_ci_ascii(line, &needle_low) } else { line.contains(pat) };
+                let matched = if ci { contains_ci_ascii(line, needle_low) } else { line.contains(pat) };
                 if matched {
                     total_hits += 1;
                     if hits.len() < limit {
@@ -307,7 +373,7 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
         let lines: Vec<&str> = text.lines().collect();
         let mut match_idxs = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            let matched = if ci { contains_ci_ascii(line, &needle_low) } else { line.contains(pat) };
+            let matched = if ci { contains_ci_ascii(line, needle_low) } else { line.contains(pat) };
             if matched {
                 match_idxs.push(i);
             }
@@ -325,7 +391,6 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
         if matched_blocks >= limit {
             continue;
         }
-        // Merge overlapping [i-ctx..=i+ctx] spans (zero duplicate context lines).
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for &mi in &match_idxs {
             let lo = mi.saturating_sub(ctx);
@@ -351,6 +416,59 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
             }
         }
     }
+    (total_hits, hits)
+}
+
+fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
+    let pat = step.get("grep").and_then(Value::as_str).unwrap_or("");
+    if pat.is_empty() {
+        return json!({ "id": id, "ok": false, "err": "empty grep pattern" });
+    }
+    let ci = step.get("ci").and_then(Value::as_bool).unwrap_or(true);
+    let limit = step.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+    let ctx = step.get("ctx").and_then(Value::as_u64).unwrap_or(0).min(50) as usize;
+    let count_only = step.get("count").and_then(Value::as_bool).unwrap_or(false);
+    let rel_root = step.get("path").and_then(Value::as_str).unwrap_or(".");
+    let base = match cwd {
+        Some(c) => Path::new(c).to_path_buf(),
+        None => PathBuf::from("."),
+    };
+    let target = base.join(rel_root);
+    let files: Arc<Vec<PathBuf>> = if target.is_file() {
+        Arc::new(vec![target])
+    } else if target.is_dir() {
+        collect_files_cached(&target)
+    } else {
+        return json!({ "id": id, "ok": false, "err": format!("path not found: {}", target.display()) });
+    };
+    let needle_low: Vec<u8> = if ci { pat.bytes().map(|b| b.to_ascii_lowercase()).collect() } else { Vec::new() };
+    let (total_hits, hits) = if files.len() >= 16 {
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8).min(files.len());
+        let chunk = (files.len() + workers - 1) / workers;
+        let parts: Vec<(usize, Vec<String>)> = std::thread::scope(|s| {
+            let hs: Vec<_> = files
+                .chunks(chunk)
+                .map(|sl| {
+                    let base_r = &base;
+                    let nl = &needle_low;
+                    s.spawn(move || grep_slice(sl, base_r, pat, nl, ci, ctx, count_only, limit))
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let mut tot = 0usize;
+        let mut merged = Vec::new();
+        for (t, h) in parts {
+            tot += t;
+            if merged.len() < limit {
+                let rem = limit - merged.len();
+                merged.extend(h.into_iter().take(rem));
+            }
+        }
+        (tot, merged)
+    } else {
+        grep_slice(&files, &base, pat, &needle_low, ci, ctx, count_only, limit)
+    };
     let body = hits.join("\n");
     let (out, tr, sp) = truncate_or_spill(id, &body, spill_dir, cfg);
     let mut v = finish_res(id, true, out, tr, sp);
