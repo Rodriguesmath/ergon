@@ -1,5 +1,6 @@
 // ergon — módulos congelados (CONTRACTS.md define posse; NÃO editar lib.rs/types.rs)
 pub mod analyze;
+pub mod batch;
 pub mod cli;
 pub mod journal;
 pub mod lexer;
