@@ -154,7 +154,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         "dry" => cli_dry(rest),
         "resume" => cli_resume(rest),
         "journal" => cli_journal(rest),
-        "batch" => cli_batch(),
+        "batch" => cli_batch(rest),
         "spill" => cli_spill(rest),
         "mcp" => cli_mcp(),
         "grammar" => cli_grammar(rest),
@@ -585,7 +585,12 @@ pub fn mcp_handle_line(line: &str) -> Option<String> {
                         return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: steps array required")).ok();
                     }
                     let (out_v, code) = crate::batch::execute_value(&args);
-                    let text = serde_json::to_string(&out_v).unwrap_or_else(|_| "{}".into());
+                    let want_text = args.get("format").and_then(|v| v.as_str()) == Some("text");
+                    let text = if want_text {
+                        crate::batch::format_text(&out_v)
+                    } else {
+                        serde_json::to_string(&out_v).unwrap_or_else(|_| "{}".into())
+                    };
                     serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -676,8 +681,9 @@ mod tests {
     }
 }
 
-fn cli_batch() -> i32 {
+fn cli_batch(rest: &[String]) -> i32 {
     use std::io::Read as _;
+    let flag_text = rest.iter().any(|a| a == "--text" || a == "-t");
     let mut raw = String::new();
     match std::io::stdin().lock().take(CAP_SCRIPT as u64 + 1).read_to_string(&mut raw) {
         Err(e) => {
@@ -697,8 +703,13 @@ fn cli_batch() -> i32 {
             return 3;
         }
     };
+    let want_text = flag_text || val.get("format").and_then(|v| v.as_str()) == Some("text");
     let (out, code) = crate::batch::execute_value(&val);
-    println!("{out}");
+    if want_text {
+        println!("{}", crate::batch::format_text(&out));
+    } else {
+        println!("{out}");
+    }
     code
 }
 

@@ -567,6 +567,68 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
     (json!({ "ok": all_ok, "results": ordered }), if all_ok { 0 } else { 2 })
 }
 
+/// Token-compact plain-text renderer: zero JSON escaping (`\n`, `\"`) and minimal envelope.
+pub fn format_text(out: &Value) -> String {
+    let Some(results) = out.get("results").and_then(Value::as_array) else {
+        return out
+            .get("err")
+            .and_then(Value::as_str)
+            .map(|e| format!("ERR: {e}"))
+            .unwrap_or_else(|| out.to_string());
+    };
+    let mut parts = Vec::with_capacity(results.len());
+    for r in results {
+        let id = r.get("id").and_then(Value::as_str).unwrap_or("?");
+        let ok = r.get("ok").and_then(Value::as_bool) == Some(true);
+        let mut hdr = if ok { format!("@{id}") } else { format!("@{id} FAIL") };
+        if let Some(h) = r.get("hits").and_then(Value::as_u64) {
+            hdr.push_str(&format!(" ({h})"));
+        }
+        if let Some(c) = r.get("code").and_then(Value::as_i64) {
+            hdr.push_str(&format!(" code={c}"));
+        }
+        if r.get("timeout").and_then(Value::as_bool) == Some(true) {
+            hdr.push_str(" timeout");
+        }
+        if r.get("skipped").and_then(Value::as_bool) == Some(true) {
+            hdr.push_str(" skipped");
+        }
+        let mut body = Vec::new();
+        if let Some(ex) = r.get("exists").and_then(Value::as_bool) {
+            if !ex {
+                body.push("missing".to_string());
+            } else if r.get("is_dir").and_then(Value::as_bool) == Some(true) {
+                body.push("dir".to_string());
+            } else {
+                let b = r.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                body.push(format!("file {b}B"));
+            }
+        } else if let Some(n) = r.get("replaced").and_then(Value::as_u64) {
+            let b = r.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+            let p = r.get("path").and_then(Value::as_str).unwrap_or("");
+            body.push(format!("replaced {n} ({b}B) {p}"));
+        } else if let Some(s) = r.get("out").and_then(Value::as_str) {
+            if !s.is_empty() {
+                body.push(s.to_string());
+            }
+        }
+        if let Some(sp) = r.get("spill").and_then(Value::as_str) {
+            body.push(format!("[truncated -> {sp}]"));
+        } else if r.get("truncated").and_then(Value::as_bool) == Some(true) {
+            body.push("[truncated]".to_string());
+        }
+        if let Some(e) = r.get("err").and_then(Value::as_str) {
+            body.push(format!("ERR: {e}"));
+        }
+        if body.is_empty() {
+            parts.push(hdr);
+        } else {
+            parts.push(format!("{hdr}\n{}", body.join("\n")));
+        }
+    }
+    parts.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
