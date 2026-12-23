@@ -584,12 +584,16 @@ pub fn mcp_handle_line(line: &str) -> Option<String> {
                     if args.get("steps").and_then(|v| v.as_array()).is_none() {
                         return serde_json::to_string(&mcp_err(id, -32602, "Invalid params: steps array required")).ok();
                     }
-                    let (out_v, code) = crate::batch::execute_value(&args);
-                    let want_text = args.get("format").and_then(|v| v.as_str()) == Some("text");
-                    let text = if want_text {
-                        crate::batch::format_text(&out_v)
-                    } else {
+                    let mut mcp_args = args;
+                    if let Some(obj) = mcp_args.as_object_mut() {
+                        obj.entry("dedup").or_insert(serde_json::json!(true));
+                    }
+                    let (out_v, code) = crate::batch::execute_value(&mcp_args);
+                    let want_json = mcp_args.get("format").and_then(|v| v.as_str()) == Some("json");
+                    let text = if want_json {
                         serde_json::to_string(&out_v).unwrap_or_else(|_| "{}".into())
+                    } else {
+                        crate::batch::format_text(&out_v)
                     };
                     serde_json::json!({
                         "jsonrpc": "2.0",
