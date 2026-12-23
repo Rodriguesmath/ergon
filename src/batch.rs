@@ -249,6 +249,8 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
     }
     let ci = step.get("ci").and_then(Value::as_bool).unwrap_or(true);
     let limit = step.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+    let ctx = step.get("ctx").and_then(Value::as_u64).unwrap_or(0).min(50) as usize;
+    let count_only = step.get("count").and_then(Value::as_bool).unwrap_or(false);
     let rel_root = step.get("path").and_then(Value::as_str).unwrap_or(".");
     let base = match cwd {
         Some(c) => Path::new(c).to_path_buf(),
@@ -267,6 +269,7 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
     let needle_low: Vec<u8> = if ci { pat.bytes().map(|b| b.to_ascii_lowercase()).collect() } else { Vec::new() };
     let mut hits = Vec::new();
     let mut total_hits = 0usize;
+    let mut matched_blocks = 0usize;
     for fp in files {
         // Perf: skip >1MB files via stat() BEFORE reading into RAM.
         if fs::metadata(&fp).map(|m| m.len() > 1_048_576).unwrap_or(true) {
@@ -278,17 +281,62 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
         }
         let Ok(text) = std::str::from_utf8(&bytes) else { continue };
         let disp = fp.strip_prefix(&base).unwrap_or(&fp).to_string_lossy().replace('\\', "/");
-        for (i, line) in text.lines().enumerate() {
-            let matched = if ci {
-                contains_ci_ascii(line, &needle_low)
-            } else {
-                line.contains(pat)
-            };
-            if matched {
-                total_hits += 1;
-                if hits.len() < limit {
-                    hits.push(format!("{disp}:{}:{}", i + 1, line.trim()));
+        if ctx == 0 && !count_only {
+            for (i, line) in text.lines().enumerate() {
+                let matched = if ci { contains_ci_ascii(line, &needle_low) } else { line.contains(pat) };
+                if matched {
+                    total_hits += 1;
+                    if hits.len() < limit {
+                        hits.push(format!("{disp}:{}:{}", i + 1, line.trim()));
+                    }
                 }
+            }
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let mut match_idxs = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let matched = if ci { contains_ci_ascii(line, &needle_low) } else { line.contains(pat) };
+            if matched {
+                match_idxs.push(i);
+            }
+        }
+        if match_idxs.is_empty() {
+            continue;
+        }
+        total_hits += match_idxs.len();
+        if count_only && ctx == 0 {
+            if hits.len() < limit {
+                hits.push(format!("{disp}: {}", match_idxs.len()));
+            }
+            continue;
+        }
+        if matched_blocks >= limit {
+            continue;
+        }
+        // Merge overlapping [i-ctx..=i+ctx] spans (zero duplicate context lines).
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for &mi in &match_idxs {
+            let lo = mi.saturating_sub(ctx);
+            let hi = (mi + ctx).min(lines.len() - 1);
+            if let Some(last) = spans.last_mut() {
+                if lo <= last.1 + 1 {
+                    last.1 = hi;
+                    continue;
+                }
+            }
+            spans.push((lo, hi));
+        }
+        let mset: HashSet<usize> = match_idxs.into_iter().collect();
+        for (lo, hi) in spans {
+            if matched_blocks >= limit {
+                break;
+            }
+            matched_blocks += 1;
+            hits.push(format!("-- {disp}:{}-{}", lo + 1, hi + 1));
+            for li in lo..=hi {
+                let mark = if mset.contains(&li) { '>' } else { ' ' };
+                hits.push(format!("{mark}{}:{}", li + 1, lines[li]));
             }
         }
     }
@@ -302,6 +350,8 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
 fn exec_ls(step: &Value, cwd: Option<&str>, id: &str) -> Value {
     let rel = step.get("ls").and_then(Value::as_str).unwrap_or(".");
     let limit = step.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let ext = step.get("ext").and_then(Value::as_str).map(|e| e.trim_start_matches('.').to_ascii_lowercase());
+    let count_only = step.get("count").and_then(Value::as_bool).unwrap_or(false);
     let p = match cwd {
         Some(c) => Path::new(c).join(rel),
         None => PathBuf::from(rel),
@@ -311,18 +361,36 @@ fn exec_ls(step: &Value, cwd: Option<&str>, id: &str) -> Value {
     };
     let mut items: Vec<String> = rd
         .flatten()
-        .map(|e| {
+        .filter_map(|e| {
             let mut n = e.file_name().to_string_lossy().to_string();
-            if e.path().is_dir() {
+            let is_dir = e.path().is_dir();
+            if let Some(ref want) = ext {
+                if is_dir {
+                    return None;
+                }
+                let got = e.path().extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                if &got != want {
+                    return None;
+                }
+            } else if is_dir {
                 n.push('/');
             }
-            n
+            Some(n)
         })
         .collect();
     items.sort();
-    let tr = items.len() > limit;
-    items.truncate(limit);
-    finish_res(id, true, items.join("\n"), tr, None)
+    let total = items.len();
+    let mut v = if count_only {
+        finish_res(id, true, total.to_string(), false, None)
+    } else {
+        let tr = total > limit;
+        items.truncate(limit);
+        finish_res(id, true, items.join("\n"), tr, None)
+    };
+    if ext.is_some() || count_only {
+        v["count"] = json!(total);
+    }
+    v
 }
 
 fn exec_replace(step: &Value, cwd: Option<&str>, id: &str) -> Value {
@@ -655,7 +723,10 @@ mod tests {
                 { "id": "verify", "read": "src/b.txt", "after": ["edit"] },
                 { "id": "wr", "write": "src/new.txt", "content": "hello\n" },
                 { "id": "ex", "exists": "src/new.txt", "after": ["wr"] },
-                { "id": "noex", "exists": "src/missing.txt" }
+                { "id": "noex", "exists": "src/missing.txt" },
+                { "id": "gctx", "grep": "gamma", "path": "src/b.txt", "ctx": 1 },
+                { "id": "gcnt", "grep": "line", "path": "src/a.txt", "count": true },
+                { "id": "lsext", "ls": "src", "ext": "txt", "count": true, "after": ["wr"] }
             ]
         });
         let (out, code) = execute_value(&payload);
@@ -670,6 +741,9 @@ mod tests {
         assert!(res[6]["out"].as_str().unwrap().contains("alpha BETA"));
         assert_eq!(res[8]["exists"].as_bool(), Some(true));
         assert_eq!(res[9]["exists"].as_bool(), Some(false));
+        assert!(res[10]["out"].as_str().unwrap().contains(">2:gamma"));
+        assert_eq!(res[11]["hits"].as_u64(), Some(60));
+        assert_eq!(res[12]["count"].as_u64(), Some(3));
         let _ = fs::remove_dir_all(&tmp);
     }
 
