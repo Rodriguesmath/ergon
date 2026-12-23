@@ -5,6 +5,7 @@ use crate::types::{Plan, RunOpts, Script};
 const USAGE: &str = "\
 uso: ergon <comando> [args]
   run <file> [-y]                    executa (gate interativo no plano; -y aprova)
+  batch                              executa array JSON de passos via stdin em paralelo (zero DSL)
   dry <file>                         plano JSON sem executar
   resume <file> --from N [-y]        re-executa do passo N (journal/checkpoint da última run)
   journal <run-id> [--filter verb=X] [--from N]   registros JSONL da run
@@ -152,6 +153,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         "dry" => cli_dry(rest),
         "resume" => cli_resume(rest),
         "journal" => cli_journal(rest),
+        "batch" => cli_batch(),
         "mcp" => cli_mcp(),
         "grammar" => cli_grammar(rest),
         "verbs" => {
@@ -549,6 +551,110 @@ fn cli_mcp() -> i32 {
             }
         }
     }
+    0
+}
+
+/// Zero-DSL parallel batch runner: reads JSON from stdin:
+///   [{"id":"a","cmd":["rg","-n","foo","src"]}, {"id":"b","read":"Cargo.toml","lines":"1-20"}]
+/// or {"cwd":"/repo","steps":[...]}.
+fn cli_batch() -> i32 {
+    use std::io::Read as _;
+    let mut raw = String::new();
+    if let Err(e) = std::io::stdin().lock().read_to_string(&mut raw) {
+        eprintln!("{}", serde_json::json!({ "ok": false, "err": format!("stdin: {e}") }));
+        return 3;
+    }
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("{}", serde_json::json!({ "ok": false, "err": format!("invalid json: {e}") }));
+            return 3;
+        }
+    };
+    let (default_cwd, steps) = match &val {
+        serde_json::Value::Array(arr) => (None, arr.clone()),
+        serde_json::Value::Object(obj) => {
+            let cwd = obj.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            let arr = obj.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            (cwd, arr)
+        }
+        _ => {
+            println!("{}", serde_json::json!({ "ok": false, "err": "expected JSON array or {cwd?, steps:[...]}" }));
+            return 3;
+        }
+    };
+    let trunc = |s: &str| -> (String, bool) {
+        let lines: Vec<&str> = s.lines().collect();
+        let mut out = if lines.len() > 40 { lines[..40].join("\n") } else { s.trim_end().to_string() };
+        let mut tr = lines.len() > 40;
+        if out.len() > 3000 {
+            let mut i = 3000;
+            while i > 0 && !out.is_char_boundary(i) { i -= 1; }
+            out.truncate(i);
+            tr = true;
+        }
+        (out, tr)
+    };
+    let results: Vec<serde_json::Value> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(steps.len());
+        for (idx, step) in steps.iter().enumerate() {
+            let dcwd = default_cwd.clone();
+            handles.push(scope.spawn(move || {
+                let id = step.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| idx.to_string());
+                let cwd = step.get("cwd").and_then(|v| v.as_str()).map(String::from).or(dcwd);
+                if let Some(path_s) = step.get("read").and_then(|v| v.as_str()) {
+                    let p = match &cwd {
+                        Some(c) => std::path::Path::new(c).join(path_s),
+                        None => std::path::PathBuf::from(path_s),
+                    };
+                    match std::fs::read_to_string(&p) {
+                        Ok(content) => {
+                            let sliced = if let Some(lr) = step.get("lines").and_then(|v| v.as_str()) {
+                                if let Some((a_s, b_s)) = lr.split_once('-') {
+                                    let a = a_s.trim().parse::<usize>().unwrap_or(1).max(1);
+                                    let b = b_s.trim().parse::<usize>().unwrap_or(usize::MAX);
+                                    content.lines().enumerate()
+                                        .filter(|(i, _)| i + 1 >= a && i + 1 <= b)
+                                        .map(|(i, l)| format!("{}:{}", i + 1, l))
+                                        .collect::<Vec<_>>().join("\n")
+                                } else { content }
+                            } else { content };
+                            let (out, tr) = trunc(&sliced);
+                            serde_json::json!({ "id": id, "ok": true, "out": out, "truncated": tr })
+                        }
+                        Err(e) => serde_json::json!({ "id": id, "ok": false, "err": e.to_string() }),
+                    }
+                } else if let Some(cmd_arr) = step.get("cmd").and_then(|v| v.as_array()) {
+                    let argv: Vec<String> = cmd_arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                    if argv.is_empty() {
+                        return serde_json::json!({ "id": id, "ok": false, "err": "empty cmd" });
+                    }
+                    let mut c = std::process::Command::new(&argv[0]);
+                    if argv.len() > 1 { c.args(&argv[1..]); }
+                    if let Some(d) = &cwd { c.current_dir(d); }
+                    c.stdin(std::process::Stdio::null());
+                    match c.output() {
+                        Ok(o) => {
+                            let code = o.status.code().unwrap_or(-1);
+                            let (out, tr) = trunc(&String::from_utf8_lossy(&o.stdout));
+                            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            if err.is_empty() {
+                                serde_json::json!({ "id": id, "ok": code == 0, "code": code, "out": out, "truncated": tr })
+                            } else {
+                                let (er, _) = trunc(&err);
+                                serde_json::json!({ "id": id, "ok": code == 0, "code": code, "out": out, "err": er, "truncated": tr })
+                            }
+                        }
+                        Err(e) => serde_json::json!({ "id": id, "ok": false, "err": e.to_string() }),
+                    }
+                } else {
+                    serde_json::json!({ "id": id, "ok": false, "err": "step must have 'cmd' (array) or 'read' (string)" })
+                }
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| serde_json::json!({"ok":false,"err":"panic"}))).collect()
+    });
+    println!("{}", serde_json::json!({ "ok": true, "results": results }));
     0
 }
 
