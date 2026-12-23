@@ -2,35 +2,69 @@
 //!
 //! Features:
 //! - Bounded worker pool sized to hardware parallelism (`std::thread::available_parallelism`)
-//! - Topological DAG execution via `"after": ["id", ...]` with cycle detection & failure skip
-//! - Zero-fork/exec in-process verbs: `read`, `grep`, `ls`, atomic `replace` (`tmp+rename`)
-//! - Direct `cmd` exec with optional per-step `timeout_ms` (never hangs)
-//! - Automatic spill to `.ergon/spill/<id>.log` when output exceeds 40 lines / 3 KB
+//! - Topological DAG execution via `"after": ["id", ...]` with cycle detection, failure skip & `fail_fast`
+//! - Zero-fork/exec in-process verbs: `read`, `grep`, `ls`, `exists`, atomic `write`, atomic `replace`
+//! - Direct `cmd` exec with default 60s timeout (override via `timeout_ms`) & 4MB pipe capture cap
+//! - Automatic spill to `.ergon/spill/<id>.log` when output exceeds configured line/byte caps
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_LINES: usize = 40;
-const MAX_BYTES: usize = 3000;
+const DEFAULT_MAX_LINES: usize = 40;
+const DEFAULT_MAX_BYTES: usize = 3000;
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const MAX_PIPE_CAPTURE: usize = 4 * 1024 * 1024; // 4 MB cap in RAM; drain remainder safely
 const MAX_GREP_FILES: usize = 2000;
 
 struct Step {
     id: String,
     cwd: Option<String>,
     after: Vec<String>,
-    timeout_ms: Option<u64>,
+    timeout_ms: u64,
     raw: Value,
 }
 
-fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>) -> (String, bool, Option<String>) {
+#[derive(Clone, Copy)]
+struct Cfg {
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+fn read_pipe_capped(pipe: Option<impl std::io::Read>) -> (Vec<u8>, bool) {
+    let Some(mut s) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut capped = false;
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < MAX_PIPE_CAPTURE {
+                    let take = n.min(MAX_PIPE_CAPTURE - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        capped = true;
+                    }
+                } else {
+                    capped = true;
+                }
+            }
+        }
+    }
+    (buf, capped)
+}
+
+fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>, cfg: Cfg) -> (String, bool, Option<String>) {
     let lines: Vec<&str> = text.lines().collect();
-    let over_lines = lines.len() > MAX_LINES;
-    let over_bytes = text.len() > MAX_BYTES;
+    let over_lines = lines.len() > cfg.max_lines;
+    let over_bytes = text.len() > cfg.max_bytes;
     if !over_lines && !over_bytes {
         return (text.trim_end().to_string(), false, None);
     }
@@ -44,9 +78,9 @@ fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>) -> (String,
             }
         }
     }
-    let mut out = if over_lines { lines[..MAX_LINES].join("\n") } else { text.trim_end().to_string() };
-    if out.len() > MAX_BYTES {
-        let mut i = MAX_BYTES;
+    let mut out = if over_lines { lines[..cfg.max_lines].join("\n") } else { text.trim_end().to_string() };
+    if out.len() > cfg.max_bytes {
+        let mut i = cfg.max_bytes;
         while i > 0 && !out.is_char_boundary(i) {
             i -= 1;
         }
@@ -55,7 +89,25 @@ fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>) -> (String,
     (out, true, spill_path)
 }
 
-fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>) -> Value {
+fn parse_line_range(spec: &str) -> (usize, usize) {
+    let s = spec.trim();
+    if let Some((a_s, b_s)) = s.split_once('-') {
+        let a = a_s.trim().parse::<usize>().unwrap_or(1).max(1);
+        let b = if b_s.trim().is_empty() {
+            usize::MAX
+        } else {
+            b_s.trim().parse::<usize>().unwrap_or(usize::MAX)
+        };
+        (a, b)
+    } else if let Ok(single) = s.parse::<usize>() {
+        let n = single.max(1);
+        (n, n)
+    } else {
+        (1, usize::MAX)
+    }
+}
+
+fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
     let path_s = step.get("read").and_then(Value::as_str).unwrap_or("");
     let p = match cwd {
         Some(c) => Path::new(c).join(path_s),
@@ -64,23 +116,18 @@ fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
     match fs::read_to_string(&p) {
         Ok(content) => {
             let sliced = if let Some(lr) = step.get("lines").and_then(Value::as_str) {
-                if let Some((a_s, b_s)) = lr.split_once('-') {
-                    let a = a_s.trim().parse::<usize>().unwrap_or(1).max(1);
-                    let b = b_s.trim().parse::<usize>().unwrap_or(usize::MAX);
-                    content
-                        .lines()
-                        .enumerate()
-                        .filter(|(i, _)| i + 1 >= a && i + 1 <= b)
-                        .map(|(i, l)| format!("{}:{}", i + 1, l))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    content
-                }
+                let (a, b) = parse_line_range(lr);
+                content
+                    .lines()
+                    .enumerate()
+                    .filter(|(i, _)| i + 1 >= a && i + 1 <= b)
+                    .map(|(i, l)| format!("{}:{}", i + 1, l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             } else {
                 content
             };
-            let (out, tr, sp) = truncate_or_spill(id, &sliced, spill_dir);
+            let (out, tr, sp) = truncate_or_spill(id, &sliced, spill_dir, cfg);
             let mut v = json!({ "id": id, "ok": true, "out": out, "truncated": tr });
             if let Some(s) = sp {
                 v["spill"] = json!(s);
@@ -88,6 +135,69 @@ fn exec_read(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
             v
         }
         Err(e) => json!({ "id": id, "ok": false, "err": e.to_string() }),
+    }
+}
+
+fn exec_exists(step: &Value, cwd: Option<&str>, id: &str) -> Value {
+    let rel = step.get("exists").and_then(Value::as_str).unwrap_or("");
+    let p = match cwd {
+        Some(c) => Path::new(c).join(rel),
+        None => PathBuf::from(rel),
+    };
+    match fs::metadata(&p) {
+        Ok(m) => json!({
+            "id": id,
+            "ok": true,
+            "exists": true,
+            "is_file": m.is_file(),
+            "is_dir": m.is_dir(),
+            "bytes": m.len()
+        }),
+        Err(_) => json!({ "id": id, "ok": true, "exists": false, "is_file": false, "is_dir": false }),
+    }
+}
+
+fn atomic_write_file(p: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+        }
+    }
+    let tmp = p.with_extension(format!("ergon.tmp.{}", std::process::id()));
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+    f.write_all(content.as_bytes()).map_err(|e| format!("write tmp: {e}"))?;
+    let _ = f.sync_all();
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, p) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename: {e}"));
+    }
+    Ok(())
+}
+
+fn exec_write(step: &Value, cwd: Option<&str>, id: &str) -> Value {
+    let rel = step.get("write").and_then(Value::as_str).unwrap_or("");
+    if rel.is_empty() {
+        return json!({ "id": id, "ok": false, "err": "empty write path" });
+    }
+    let Some(body) = step.get("content").and_then(Value::as_str) else {
+        return json!({ "id": id, "ok": false, "err": "write requires 'content' string" });
+    };
+    let append = step.get("append").and_then(Value::as_bool).unwrap_or(false);
+    let p = match cwd {
+        Some(c) => Path::new(c).join(rel),
+        None => PathBuf::from(rel),
+    };
+    let final_body = if append {
+        let mut prev = fs::read_to_string(&p).unwrap_or_default();
+        prev.push_str(body);
+        prev
+    } else {
+        body.to_string()
+    };
+    match atomic_write_file(&p, &final_body) {
+        Ok(()) => json!({ "id": id, "ok": true, "path": rel, "bytes": final_body.len(), "mode": if append { "append" } else { "write" } }),
+        Err(e) => json!({ "id": id, "ok": false, "err": e }),
     }
 }
 
@@ -113,7 +223,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, max: usize) {
     }
 }
 
-fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>) -> Value {
+fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
     let pat = step.get("grep").and_then(Value::as_str).unwrap_or("");
     if pat.is_empty() {
         return json!({ "id": id, "ok": false, "err": "empty grep pattern" });
@@ -160,7 +270,7 @@ fn exec_grep(step: &Value, cwd: Option<&str>, id: &str, spill_dir: Option<&Path>
         }
     }
     let body = hits.join("\n");
-    let (out, tr, sp) = truncate_or_spill(id, &body, spill_dir);
+    let (out, tr, sp) = truncate_or_spill(id, &body, spill_dir, cfg);
     let mut v = json!({ "id": id, "ok": true, "hits": total_hits, "out": out, "truncated": tr });
     if let Some(s) = sp {
         v["spill"] = json!(s);
@@ -205,6 +315,10 @@ fn exec_replace(step: &Value, cwd: Option<&str>, id: &str) -> Value {
     if old_s.is_empty() {
         return json!({ "id": id, "ok": false, "err": "'old' must be non-empty" });
     }
+    if old_s == new_s {
+        return json!({ "id": id, "ok": false, "err": "no-op replace ('old' == 'new')" });
+    }
+    let replace_all = step.get("all").and_then(Value::as_bool).unwrap_or(false);
     let p = match cwd {
         Some(c) => Path::new(c).join(rel),
         None => PathBuf::from(rel),
@@ -214,24 +328,19 @@ fn exec_replace(step: &Value, cwd: Option<&str>, id: &str) -> Value {
         Err(e) => return json!({ "id": id, "ok": false, "err": e.to_string() }),
     };
     let count = content.matches(old_s).count();
-    if count != 1 {
+    if count == 0 || (!replace_all && count != 1) {
         return json!({ "id": id, "ok": false, "err": format!("anchor must match exactly once (found {count})") });
     }
-    let updated = content.replacen(old_s, new_s, 1);
-    let tmp = p.with_extension(format!("ergon.tmp.{}", std::process::id()));
-    if let Err(e) = fs::write(&tmp, &updated) {
-        return json!({ "id": id, "ok": false, "err": format!("write tmp: {e}") });
+    let updated = if replace_all { content.replace(old_s, new_s) } else { content.replacen(old_s, new_s, 1) };
+    match atomic_write_file(&p, &updated) {
+        Ok(()) => json!({ "id": id, "ok": true, "path": rel, "replaced": if replace_all { count } else { 1 }, "bytes": updated.len() }),
+        Err(e) => json!({ "id": id, "ok": false, "err": e }),
     }
-    if let Err(e) = fs::rename(&tmp, &p) {
-        let _ = fs::remove_file(&tmp);
-        return json!({ "id": id, "ok": false, "err": format!("rename: {e}") });
-    }
-    json!({ "id": id, "ok": true, "path": rel, "bytes": updated.len() })
 }
 
-fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: Option<u64>, spill_dir: Option<&Path>) -> Value {
+fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: u64, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
     let Some(cmd_arr) = step.get("cmd").and_then(Value::as_array) else {
-        return json!({ "id": id, "ok": false, "err": "step must have cmd, read, grep, ls, or replace" });
+        return json!({ "id": id, "ok": false, "err": "step must have cmd, read, grep, ls, exists, write, or replace" });
     };
     let argv: Vec<String> = cmd_arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
     if argv.is_empty() {
@@ -251,55 +360,39 @@ fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: Option<u64>, 
         Err(e) => return json!({ "id": id, "ok": false, "err": e.to_string() }),
     };
     let t0 = Instant::now();
-    // Drain stdout & stderr concurrently BEFORE waiting to prevent >64KB pipe-buffer deadlock.
+    // Drain stdout & stderr concurrently with a 4MB RAM cap BEFORE waiting (prevents >64KB deadlock & OOM).
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_h = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_h = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let out_h = std::thread::spawn(move || read_pipe_capped(stdout_pipe));
+    let err_h = std::thread::spawn(move || read_pipe_capped(stderr_pipe));
 
-    let deadline = timeout_ms.map(Duration::from_millis);
+    let max_d = Duration::from_millis(timeout_ms);
     let mut timed_out = false;
-    let status = if let Some(max_d) = deadline {
-        let mut backoff = Duration::from_micros(100);
-        loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if t0.elapsed() >= max_d {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_millis(5));
+    let mut backoff = Duration::from_micros(100);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if t0.elapsed() >= max_d {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
                 }
-                Err(_) => break None,
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(5));
             }
+            Err(_) => break None,
         }
-    } else {
-        child.wait().ok()
     };
-    let out_b = out_h.join().unwrap_or_default();
-    let err_b = err_h.join().unwrap_or_default();
+    let (out_b, out_cap) = out_h.join().unwrap_or_default();
+    let (err_b, err_cap) = err_h.join().unwrap_or_default();
     if timed_out {
-        return json!({ "id": id, "ok": false, "timeout": true, "err": format!("timeout after {}ms", timeout_ms.unwrap()) });
+        return json!({ "id": id, "ok": false, "timeout": true, "err": format!("timeout after {timeout_ms}ms") });
     }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let (out, tr, sp) = truncate_or_spill(id, &String::from_utf8_lossy(&out_b), spill_dir);
+    let (out, tr, sp) = truncate_or_spill(id, &String::from_utf8_lossy(&out_b), spill_dir, cfg);
     let err_raw = String::from_utf8_lossy(&err_b).trim().to_string();
     let mut v = json!({
         "id": id,
@@ -307,44 +400,51 @@ fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: Option<u64>, 
         "code": code,
         "ms": (ms * 10.0).round() / 10.0,
         "out": out,
-        "truncated": tr
+        "truncated": tr || out_cap || err_cap
     });
     if let Some(s) = sp {
         v["spill"] = json!(s);
     }
     if !err_raw.is_empty() {
-        let (er, _, _) = truncate_or_spill(&format!("{id}_err"), &err_raw, spill_dir);
+        let (er, _, _) = truncate_or_spill(&format!("{id}_err"), &err_raw, spill_dir, cfg);
         v["err"] = json!(er);
     }
     v
 }
 
-fn run_step(step: &Step, spill_dir: Option<&Path>) -> Value {
+fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
     let cwd = step.cwd.as_deref();
     if step.raw.get("read").is_some() {
-        exec_read(&step.raw, cwd, &step.id, spill_dir)
+        exec_read(&step.raw, cwd, &step.id, spill_dir, cfg)
     } else if step.raw.get("grep").is_some() {
-        exec_grep(&step.raw, cwd, &step.id, spill_dir)
+        exec_grep(&step.raw, cwd, &step.id, spill_dir, cfg)
     } else if step.raw.get("ls").is_some() {
         exec_ls(&step.raw, cwd, &step.id)
+    } else if step.raw.get("exists").is_some() {
+        exec_exists(&step.raw, cwd, &step.id)
+    } else if step.raw.get("write").is_some() {
+        exec_write(&step.raw, cwd, &step.id)
     } else if step.raw.get("replace").is_some() {
         exec_replace(&step.raw, cwd, &step.id)
     } else {
-        exec_cmd(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir)
+        exec_cmd(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
     }
 }
 
-/// Execute a JSON batch/DAG payload (array of steps or `{cwd?, spill?, steps:[...]}`).
+/// Execute a JSON batch/DAG payload (array of steps or `{cwd?, spill?, fail_fast?, max_lines?, max_bytes?, steps:[...]}`).
 pub fn execute_value(val: &Value) -> (Value, i32) {
-    let (default_cwd, use_spill, raw_steps) = match val {
-        Value::Array(arr) => (None, false, arr.clone()),
+    let (default_cwd, use_spill, fail_fast, cfg, raw_steps) = match val {
+        Value::Array(arr) => (None, false, false, Cfg { max_lines: DEFAULT_MAX_LINES, max_bytes: DEFAULT_MAX_BYTES }, arr.clone()),
         Value::Object(obj) => {
             let cwd = obj.get("cwd").and_then(Value::as_str).map(String::from);
             let spill = obj.get("spill").and_then(Value::as_bool).unwrap_or(false);
+            let ff = obj.get("fail_fast").and_then(Value::as_bool).unwrap_or(false);
+            let max_lines = obj.get("max_lines").and_then(Value::as_u64).map(|v| (v as usize).clamp(5, 200)).unwrap_or(DEFAULT_MAX_LINES);
+            let max_bytes = obj.get("max_bytes").and_then(Value::as_u64).map(|v| (v as usize).clamp(200, 32_000)).unwrap_or(DEFAULT_MAX_BYTES);
             let arr = obj.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
-            (cwd, spill, arr)
+            (cwd, spill, ff, Cfg { max_lines, max_bytes }, arr)
         }
-        _ => return (json!({ "ok": false, "err": "expected JSON array or {cwd?, spill?, steps:[...]}" }), 3),
+        _ => return (json!({ "ok": false, "err": "expected JSON array or {cwd?, spill?, fail_fast?, steps:[...]}" }), 3),
     };
 
     let mut steps: Vec<Step> = Vec::with_capacity(raw_steps.len());
@@ -360,10 +460,9 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        let timeout_ms = raw.get("timeout_ms").and_then(Value::as_u64);
+        let timeout_ms = raw.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).clamp(10, 600_000);
         steps.push(Step { id, cwd, after, timeout_ms, raw });
     }
-    // Validate dependency references
     for st in &steps {
         for dep in &st.after {
             if !ids.contains(dep) {
@@ -385,8 +484,16 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
     let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
     let mut done: HashMap<String, Value> = HashMap::with_capacity(steps.len());
     let mut pending: Vec<usize> = (0..steps.len()).collect();
+    let mut any_failed = false;
 
     while !pending.is_empty() {
+        if fail_fast && any_failed {
+            for idx in pending {
+                let id = steps[idx].id.clone();
+                done.insert(id.clone(), json!({ "id": id, "ok": false, "skipped": true, "err": "fail_fast triggered" }));
+            }
+            break;
+        }
         let mut ready = Vec::new();
         let mut skipped = Vec::new();
         let mut still = Vec::new();
@@ -421,7 +528,7 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
                     hs.push(scope.spawn(move || {
                         slice.iter().map(|&idx| {
                             let st = &steps_ref[idx];
-                            (st.id.clone(), run_step(st, sp_ref))
+                            (st.id.clone(), run_step(st, sp_ref, cfg))
                         }).collect::<Vec<_>>()
                     }));
                 }
@@ -429,6 +536,9 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
             });
             for batch in wave_out {
                 for (id, v) in batch {
+                    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                        any_failed = true;
+                    }
                     done.insert(id, v);
                 }
             }
@@ -436,7 +546,10 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
         pending = still;
     }
 
-    let ordered: Vec<Value> = steps.iter().map(|st| done.remove(&st.id).unwrap()).collect();
+    let ordered: Vec<Value> = steps
+        .iter()
+        .map(|st| done.remove(&st.id).unwrap_or_else(|| json!({ "id": st.id, "ok": false, "err": "missing result" })))
+        .collect();
     let all_ok = ordered.iter().all(|v| v.get("ok").and_then(Value::as_bool) == Some(true));
     (json!({ "ok": all_ok, "results": ordered }), if all_ok { 0 } else { 2 })
 }
@@ -446,7 +559,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dag_inproc_verbs_replace_and_spill_work() {
+    fn dag_inproc_verbs_replace_write_exists_and_spill_work() {
         let tmp = std::env::temp_dir().join(format!("ergon_batch_t_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src")).unwrap();
@@ -461,8 +574,13 @@ mod tests {
                 { "id": "ls", "ls": "src" },
                 { "id": "grep", "grep": "alpha" },
                 { "id": "read_big", "read": "src/a.txt" },
+                { "id": "read_one", "read": "src/b.txt", "lines": "2" },
+                { "id": "read_open", "read": "src/b.txt", "lines": "2-" },
                 { "id": "edit", "replace": "src/b.txt", "old": "beta", "new": "BETA" },
-                { "id": "verify", "read": "src/b.txt", "after": ["edit"] }
+                { "id": "verify", "read": "src/b.txt", "after": ["edit"] },
+                { "id": "wr", "write": "src/new.txt", "content": "hello\n" },
+                { "id": "ex", "exists": "src/new.txt", "after": ["wr"] },
+                { "id": "noex", "exists": "src/missing.txt" }
             ]
         });
         let (out, code) = execute_value(&payload);
@@ -472,16 +590,23 @@ mod tests {
         assert_eq!(res[1]["hits"].as_u64(), Some(1));
         assert_eq!(res[2]["truncated"].as_bool(), Some(true));
         assert!(res[2]["spill"].as_str().unwrap().contains("read_big.log"));
-        assert!(res[4]["out"].as_str().unwrap().contains("alpha BETA"));
+        assert_eq!(res[3]["out"].as_str(), Some("2:gamma"));
+        assert_eq!(res[4]["out"].as_str(), Some("2:gamma"));
+        assert!(res[6]["out"].as_str().unwrap().contains("alpha BETA"));
+        assert_eq!(res[8]["exists"].as_bool(), Some(true));
+        assert_eq!(res[9]["exists"].as_bool(), Some(false));
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn dag_skips_dependents_on_failure_and_rejects_cycles() {
-        let fail_dag = json!([
-            { "id": "bad", "replace": "/no/such/file", "old": "a", "new": "b" },
-            { "id": "child", "ls": ".", "after": ["bad"] }
-        ]);
+    fn dag_skips_dependents_fail_fast_and_rejects_cycles() {
+        let fail_dag = json!({
+            "fail_fast": true,
+            "steps": [
+                { "id": "bad", "replace": "/no/such/file", "old": "a", "new": "b" },
+                { "id": "child", "ls": ".", "after": ["bad"] }
+            ]
+        });
         let (out, code) = execute_value(&fail_dag);
         assert_eq!(code, 2);
         assert_eq!(out["results"][1]["skipped"].as_bool(), Some(true));
@@ -496,40 +621,40 @@ mod tests {
     }
 
     #[test]
-    fn cmd_timeout_triggers_cleanly() {
-        let payload = json!([{ "id": "slow", "cmd": ["sleep", "5"], "timeout_ms": 80 }]);
-        let (out, code) = execute_value(&payload);
-        assert_eq!(code, 2);
-        assert_eq!(out["results"][0]["timeout"].as_bool(), Some(true));
-    }
+    fn cmd_timeout_and_large_pipes_do_not_deadlock() {
+        let (tout, tcode) = execute_value(&json!([{ "id": "slow", "cmd": ["sleep", "5"], "timeout_ms": 80 }]));
+        assert_eq!(tcode, 2);
+        assert_eq!(tout["results"][0]["timeout"].as_bool(), Some(true));
 
-    #[test]
-    fn cmd_large_stdout_and_stderr_do_not_deadlock() {
-        let payload = json!([{
+        let (bout, bcode) = execute_value(&json!([{
             "id": "bigpipe",
             "cmd": ["python3", "-c", "import sys; sys.stdout.write('A'*262144); sys.stderr.write('E'*131072)"],
             "timeout_ms": 5000
-        }]);
-        let (out, code) = execute_value(&payload);
-        assert_eq!(code, 0, "got: {out}");
-        assert_eq!(out["results"][0]["truncated"].as_bool(), Some(true));
+        }]));
+        assert_eq!(bcode, 0, "got: {bout}");
+        assert_eq!(bout["results"][0]["truncated"].as_bool(), Some(true));
     }
 
     #[test]
-    fn hostile_batch_inputs_fail_cleanly() {
-        assert_eq!(execute_value(&json!("not-array-or-obj")).1, 3);
+    fn hostile_batch_inputs_and_replace_all_work() {
+        assert_eq!(execute_value(&json!("bad")).1, 3);
         assert_eq!(execute_value(&json!([{"id":"a","ls":"."},{"id":"a","ls":"."}])).1, 3);
         assert_eq!(execute_value(&json!([{"id":"a","ls":".","after":["missing"]}])).1, 3);
         assert_eq!(execute_value(&json!([{"id":"e","cmd":[]}])).1, 2);
         assert_eq!(execute_value(&json!([{"id":"g","grep":"x","path":"/no/such/dir"}])).1, 2);
 
-        // Ambiguous replace anchor (2 occurrences) must be rejected without mutating file
         let tmp = std::env::temp_dir().join(format!("ergon_ambig_{}", std::process::id()));
         fs::write(&tmp, "dup\ndup\n").unwrap();
-        let (rout, rcode) = execute_value(&json!([{"id":"r","replace":tmp.to_string_lossy(),"old":"dup","new":"ok"}]));
-        assert_eq!(rcode, 2, "got: {rout}");
-        assert!(rout["results"][0]["err"].as_str().unwrap().contains("found 2"));
-        assert_eq!(fs::read_to_string(&tmp).unwrap(), "dup\ndup\n");
+        let (n1, c1) = execute_value(&json!([{"id":"noop","replace":tmp.to_string_lossy(),"old":"dup","new":"dup"}]));
+        assert_eq!(c1, 2);
+        assert!(n1["results"][0]["err"].as_str().unwrap().contains("no-op"));
+        let (r1, rc1) = execute_value(&json!([{"id":"r","replace":tmp.to_string_lossy(),"old":"dup","new":"ok"}]));
+        assert_eq!(rc1, 2, "got: {r1}");
+        assert!(r1["results"][0]["err"].as_str().unwrap().contains("found 2"));
+        let (r2, rc2) = execute_value(&json!([{"id":"ra","replace":tmp.to_string_lossy(),"old":"dup","new":"ok","all":true}]));
+        assert_eq!(rc2, 0, "got: {r2}");
+        assert_eq!(r2["results"][0]["replaced"].as_u64(), Some(2));
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "ok\nok\n");
         let _ = fs::remove_file(&tmp);
     }
 }

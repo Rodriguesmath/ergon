@@ -451,21 +451,28 @@ fn cli_journal(rest: &[String]) -> i32 {
 }
 
 /// E45: Read a slice of a spill file under `.ergon/spill/` (pass-by-reference).
-/// Rejects path traversal (`..`).
+/// Rejects path traversal (`..`, `\`, absolute paths, and symlink escapes).
 fn cli_spill(rest: &[String]) -> i32 {
     let Some(ref_name) = rest.first() else {
         eprintln!("uso: ergon spill <ref> [a-b]");
         return 3;
     };
-    if ref_name.contains("..") || ref_name.starts_with('/') {
-        eprintln!("{}", serde_json::json!({ "ok": false, "err": "invalid spill ref (no '..' or absolute path)" }));
+    if ref_name.contains("..") || ref_name.contains('\\') || ref_name.starts_with('/') {
+        eprintln!("{}", serde_json::json!({ "ok": false, "err": "invalid spill ref (no '..', '\\\\' or absolute path)" }));
         return 3;
     }
+    let spill_root = state_dir().join("spill");
     let p = if ref_name.starts_with(".ergon/") {
         std::path::PathBuf::from(ref_name)
     } else {
-        state_dir().join("spill").join(ref_name)
+        spill_root.join(ref_name)
     };
+    if let (Ok(croot), Ok(cp)) = (std::fs::canonicalize(&spill_root), std::fs::canonicalize(&p)) {
+        if !cp.starts_with(&croot) {
+            eprintln!("{}", serde_json::json!({ "ok": false, "err": "spill path escapes .ergon/spill/" }));
+            return 3;
+        }
+    }
     let content = match std::fs::read_to_string(&p) {
         Ok(c) => c,
         Err(e) => {
@@ -501,6 +508,12 @@ pub fn mcp_handle_line(line: &str) -> Option<String> {
     if !req.is_object() {
         return serde_json::to_string(&mcp_err(serde_json::Value::Null, -32600, "Invalid Request: expected object")).ok();
     }
+    if let Some(jv) = req.get("jsonrpc") {
+        if jv.as_str() != Some("2.0") {
+            let rid = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            return serde_json::to_string(&mcp_err(rid, -32600, "Invalid Request: jsonrpc must be '2.0'")).ok();
+        }
+    }
     let id = match req.get("id") {
         None => return None, // notification
         Some(v) if v.is_string() || v.is_number() || v.is_null() => v.clone(),
@@ -520,6 +533,7 @@ pub fn mcp_handle_line(line: &str) -> Option<String> {
             }
         }),
         "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "resources/list" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
         "tools/list" => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -653,8 +667,11 @@ mod tests {
         assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"script":123}}}"#).unwrap().contains("-32602"));
         let list = mcp_handle_line(r#"{"jsonrpc":"2.0","id":"l","method":"tools/list"}"#).unwrap();
         assert!(list.contains("ergon_batch") && list.contains("\"name\":\"run\""));
+        assert!(mcp_handle_line(r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#).unwrap().contains("-32600"));
+        assert!(mcp_handle_line(r#"{"jsonrpc":"2.0","id":10,"method":"resources/list"}"#).unwrap().contains("\"resources\":[]"));
         // Traversal rejected
         assert_eq!(cli_spill(&["../secret".to_string()]), 3);
+        assert_eq!(cli_spill(&["a\\..\\b".to_string()]), 3);
         assert_eq!(cli_spill(&["/etc/passwd".to_string()]), 3);
     }
 }
@@ -662,9 +679,16 @@ mod tests {
 fn cli_batch() -> i32 {
     use std::io::Read as _;
     let mut raw = String::new();
-    if let Err(e) = std::io::stdin().lock().read_to_string(&mut raw) {
-        eprintln!("{}", serde_json::json!({ "ok": false, "err": format!("stdin: {e}") }));
-        return 3;
+    match std::io::stdin().lock().take(CAP_SCRIPT as u64 + 1).read_to_string(&mut raw) {
+        Err(e) => {
+            println!("{}", serde_json::json!({ "ok": false, "err": format!("stdin: {e}") }));
+            return 3;
+        }
+        Ok(n) if n > CAP_SCRIPT => {
+            println!("{}", serde_json::json!({ "ok": false, "err": format!("batch payload > 1 MB ({n} bytes)") }));
+            return 3;
+        }
+        Ok(_) => {}
     }
     let val: serde_json::Value = match serde_json::from_str(&raw) {
         Ok(v) => v,

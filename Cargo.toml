@@ -1,7 +1,12 @@
 [package]
 name = "ergon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Capability-gated action DSL and parallel JSON/DAG batch executor for LLM agents"
+license = "MIT"
+readme = "README.md"
+keywords = ["llm", "agents", "mcp", "dag", "sandbox"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
