@@ -696,14 +696,25 @@ fn cli_batch(rest: &[String]) -> i32 {
         }
         Ok(_) => {}
     }
-    let val: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("{}", serde_json::json!({ "ok": false, "err": format!("invalid json: {e}") }));
-            return 3;
+    let trimmed = raw.trim_start();
+    let (val, auto_text): (serde_json::Value, bool) = if trimmed.starts_with('@') {
+        match crate::batch::parse_at_blocks(trimmed) {
+            Ok(v) => (v, true),
+            Err(e) => {
+                println!("ERR: {e}");
+                return 3;
+            }
+        }
+    } else {
+        match serde_json::from_str(&raw) {
+            Ok(v) => (v, false),
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "err": format!("invalid json: {e}") }));
+                return 3;
+            }
         }
     };
-    let want_text = flag_text || val.get("format").and_then(|v| v.as_str()) == Some("text");
+    let want_text = flag_text || auto_text || val.get("format").and_then(|v| v.as_str()) == Some("text");
     let (out, code) = crate::batch::execute_value(&val);
     if want_text {
         println!("{}", crate::batch::format_text(&out));

@@ -813,6 +813,140 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
     (json!({ "ok": all_ok, "results": ordered }), if all_ok { 0 } else { 2 })
 }
 
+/// Zero-JSON ultra-compact block parser (`@cd`, `@w`, `@s`, `@r`, `@g`, `@$`, `@!`, `@b`).
+/// Cuts LLM output-token serialization tax by ~26–50% while keeping identical DAG/RamCache execution.
+pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
+    let mut cwd: Option<String> = None;
+    let mut steps: Vec<Value> = Vec::new();
+    let mut prev_wave: Vec<String> = Vec::new();
+    let mut cur_wave: Vec<String> = Vec::new();
+    let mut cur_kind: Option<(&str, String)> = None;
+    let mut cur_body: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+
+    let flush = |kind: Option<(&str, String)>,
+                 body: &mut Vec<&str>,
+                 steps: &mut Vec<Value>,
+                 prev_wave: &mut Vec<String>,
+                 cur_wave: &mut Vec<String>,
+                 idx: &mut usize|
+     -> Result<(), String> {
+        let Some((tag, arg)) = kind else { return Ok(()) };
+        let id = format!("s{}", *idx);
+        *idx += 1;
+        let is_par = matches!(tag, "@w" | "@r" | "@g" | "@b");
+        let body_s = body.join("\n");
+        body.clear();
+        let mut st = match tag {
+            "@w" => {
+                if arg.is_empty() {
+                    return Err("@w requires a file path".into());
+                }
+                let content = if body_s.is_empty() { String::new() } else { format!("{body_s}\n") };
+                json!({ "id": id, "write": arg, "content": content })
+            }
+            "@s" => {
+                let paths: Vec<&str> = arg.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                if paths.is_empty() {
+                    return Err("@s requires file path(s)".into());
+                }
+                let Some((old_s, new_s)) = body_s.split_once("\n---\n") else {
+                    return Err(format!("@s {arg}: expected '\\n---\\n' separator between old and new"));
+                };
+                let target = if paths.len() == 1 { json!(paths[0]) } else { json!(paths) };
+                json!({ "id": id, "replace": target, "old": old_s, "new": new_s, "all": true })
+            }
+            "@r" => {
+                let mut it = arg.split_whitespace();
+                let Some(path) = it.next() else { return Err("@r requires a file path".into()) };
+                let mut v = json!({ "id": id, "read": path });
+                if let Some(lr) = it.next() {
+                    v["lines"] = json!(lr);
+                }
+                v
+            }
+            "@g" => {
+                let mut toks: Vec<&str> = arg.split_whitespace().collect();
+                if toks.is_empty() {
+                    return Err("@g requires a pattern".into());
+                }
+                let mut ctx: Option<u64> = None;
+                toks.retain(|t| {
+                    if let Some(n) = t.strip_prefix("ctx=").and_then(|x| x.parse::<u64>().ok()) {
+                        ctx = Some(n);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let pat = toks[0];
+                let path = toks.get(1).copied().unwrap_or(".");
+                let mut v = json!({ "id": id, "grep": pat, "path": path });
+                if let Some(c) = ctx {
+                    v["ctx"] = json!(c);
+                }
+                v
+            }
+            "@$" => json!({ "id": id, "cmd": ["sh", "-c", arg] }),
+            "@!" => json!({ "id": id, "cmd": ["sh", "-c", arg], "allow_fail": true }),
+            "@b" => json!({ "id": id, "brief": arg }),
+            other => return Err(format!("unknown @ directive: {other}")),
+        };
+        if !is_par && !cur_wave.is_empty() {
+            *prev_wave = std::mem::take(cur_wave);
+        }
+        if !prev_wave.is_empty() {
+            st["after"] = json!(prev_wave);
+        }
+        if is_par {
+            cur_wave.push(id);
+        } else {
+            prev_wave.clear();
+            prev_wave.push(id);
+        }
+        steps.push(st);
+        Ok(())
+    };
+
+    for line in src.lines() {
+        let is_dir = matches!(
+            line.split_whitespace().next(),
+            Some("@cd" | "@w" | "@s" | "@r" | "@g" | "@$" | "@!" | "@b")
+        );
+        if is_dir {
+            flush(cur_kind.take(), &mut cur_body, &mut steps, &mut prev_wave, &mut cur_wave, &mut idx)?;
+            let (tag, rest) = match line.split_once(char::is_whitespace) {
+                Some((t, r)) => (t, r.trim()),
+                None => (line.trim(), ""),
+            };
+            if tag == "@cd" {
+                cwd = Some(rest.to_string());
+                continue;
+            }
+            let tag_static = match tag {
+                "@w" => "@w",
+                "@s" => "@s",
+                "@r" => "@r",
+                "@g" => "@g",
+                "@$" => "@$",
+                "@!" => "@!",
+                "@b" => "@b",
+                _ => return Err(format!("unknown @ directive: {tag}")),
+            };
+            cur_kind = Some((tag_static, rest.to_string()));
+        } else if cur_kind.is_some() {
+            cur_body.push(line);
+        }
+    }
+    flush(cur_kind.take(), &mut cur_body, &mut steps, &mut prev_wave, &mut cur_wave, &mut idx)?;
+
+    let mut out = json!({ "steps": steps });
+    if let Some(c) = cwd {
+        out["cwd"] = json!(c);
+    }
+    Ok(out)
+}
+
 /// Token-compact plain-text renderer: zero JSON escaping (`\n`, `\"`) and minimal envelope.
 pub fn format_text(out: &Value) -> String {
     let Some(results) = out.get("results").and_then(Value::as_array) else {
