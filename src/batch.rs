@@ -22,11 +22,13 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_PIPE_CAPTURE: usize = 4 * 1024 * 1024; // 4 MB cap in RAM; drain remainder safely
 const MAX_GREP_FILES: usize = 2000;
 const MAX_RAM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MB hard cap for in-RAM file cache
+const MAX_SEEN_ENTRIES: usize = 4096;
 
 struct RamCache {
     bytes: usize,
     files: HashMap<PathBuf, (u64, Option<SystemTime>, Arc<str>)>,
     dirs: HashMap<PathBuf, (Option<SystemTime>, Arc<Vec<PathBuf>>)>,
+    seen: HashMap<String, u64>,
 }
 
 fn ram_cache() -> &'static Mutex<RamCache> {
@@ -36,8 +38,59 @@ fn ram_cache() -> &'static Mutex<RamCache> {
             bytes: 0,
             files: HashMap::new(),
             dirs: HashMap::new(),
+            seen: HashMap::new(),
         })
     })
+}
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn dedup_step_key(st: &Step) -> Option<String> {
+    let cwd = st.cwd.as_deref().unwrap_or("");
+    if let Some(p) = st.raw.get("read").and_then(Value::as_str) {
+        let lr = st.raw.get("lines").and_then(Value::as_str).unwrap_or("");
+        return Some(format!("R|{cwd}|{p}|{lr}"));
+    }
+    if let Some(pat) = st.raw.get("grep").and_then(Value::as_str) {
+        let root = st.raw.get("path").and_then(Value::as_str).unwrap_or(".");
+        let ctx = st.raw.get("ctx").and_then(Value::as_u64).unwrap_or(0);
+        let cnt = st.raw.get("count").and_then(Value::as_bool).unwrap_or(false);
+        return Some(format!("G|{cwd}|{root}|{pat}|{ctx}|{cnt}"));
+    }
+    if let Some(q) = st.raw.get("brief").and_then(Value::as_str) {
+        return Some(format!("B|{cwd}|{q}"));
+    }
+    None
+}
+
+fn apply_seen_dedup(st: &Step, v: &mut Value) {
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(key) = dedup_step_key(st) else { return };
+    let Some(out_s) = v.get("out").and_then(Value::as_str) else { return };
+    if out_s.len() < 64 {
+        return;
+    }
+    let h = fnv1a64(out_s);
+    if let Ok(mut c) = ram_cache().lock() {
+        if c.seen.get(&key).copied() == Some(h) {
+            v["out"] = json!("[unchanged in RAM]");
+            v["dedup"] = json!(true);
+            return;
+        }
+        if c.seen.len() >= MAX_SEEN_ENTRIES {
+            c.seen.clear();
+        }
+        c.seen.insert(key, h);
+    }
 }
 
 fn invalidate_cached_file(p: &Path) {
@@ -720,16 +773,17 @@ fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
 
 /// Execute a JSON batch/DAG payload (array of steps or `{cwd?, spill?, fail_fast?, max_lines?, max_bytes?, steps:[...]}`).
 pub fn execute_value(val: &Value) -> (Value, i32) {
-    let (default_cwd, use_spill, fail_fast, cfg, raw_steps) = match val {
-        Value::Array(arr) => (None, false, false, Cfg { max_lines: DEFAULT_MAX_LINES, max_bytes: DEFAULT_MAX_BYTES }, arr.clone()),
+    let (default_cwd, use_spill, fail_fast, dedup, cfg, raw_steps) = match val {
+        Value::Array(arr) => (None, false, false, false, Cfg { max_lines: DEFAULT_MAX_LINES, max_bytes: DEFAULT_MAX_BYTES }, arr.clone()),
         Value::Object(obj) => {
             let cwd = obj.get("cwd").and_then(Value::as_str).map(String::from);
             let spill = obj.get("spill").and_then(Value::as_bool).unwrap_or(false);
             let ff = obj.get("fail_fast").and_then(Value::as_bool).unwrap_or(false);
+            let dd = obj.get("dedup").and_then(Value::as_bool).unwrap_or(false);
             let max_lines = obj.get("max_lines").and_then(Value::as_u64).map(|v| (v as usize).clamp(5, 200)).unwrap_or(DEFAULT_MAX_LINES);
             let max_bytes = obj.get("max_bytes").and_then(Value::as_u64).map(|v| (v as usize).clamp(200, 32_000)).unwrap_or(DEFAULT_MAX_BYTES);
             let arr = obj.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
-            (cwd, spill, ff, Cfg { max_lines, max_bytes }, arr)
+            (cwd, spill, ff, dd, Cfg { max_lines, max_bytes }, arr)
         }
         _ => return (json!({ "ok": false, "err": "expected JSON array or {cwd?, spill?, fail_fast?, steps:[...]}" }), 3),
     };
@@ -819,7 +873,11 @@ pub fn execute_value(val: &Value) -> (Value, i32) {
                     hs.push(scope.spawn(move || {
                         slice.iter().map(|&idx| {
                             let st = &steps_ref[idx];
-                            (st.id.clone(), run_step(st, sp_ref, cfg))
+                            let mut v = run_step(st, sp_ref, cfg);
+                            if dedup {
+                                apply_seen_dedup(st, &mut v);
+                            }
+                            (st.id.clone(), v)
                         }).collect::<Vec<_>>()
                     }));
                 }
@@ -1129,6 +1187,23 @@ mod tests {
         let (out, code) = execute_value(&fail_dag);
         assert_eq!(code, 2);
         assert_eq!(out["results"][1]["skipped"].as_bool(), Some(true));
+
+        let tmp = std::env::temp_dir().join(format!("ergon_dedup_t_{}", std::process::id()));
+        let body = "alpha beta gamma delta\n".repeat(6);
+        fs::write(&tmp, &body).unwrap();
+        let dd_req = json!({ "dedup": true, "steps": [{ "id": "r1", "read": tmp.to_string_lossy() }] });
+        let (d1, dc1) = execute_value(&dd_req);
+        assert_eq!(dc1, 0);
+        assert!(d1["results"][0]["out"].as_str().unwrap().contains("alpha"));
+        let (d2, dc2) = execute_value(&json!({ "dedup": true, "steps": [{ "id": "r2", "read": tmp.to_string_lossy() }] }));
+        assert_eq!(dc2, 0);
+        assert_eq!(d2["results"][0]["out"].as_str(), Some("[unchanged in RAM]"));
+        assert_eq!(d2["results"][0]["dedup"].as_bool(), Some(true));
+        fs::write(&tmp, format!("{body}changed\n")).unwrap();
+        let (d3, dc3) = execute_value(&dd_req);
+        assert_eq!(dc3, 0);
+        assert!(d3["results"][0]["out"].as_str().unwrap().contains("changed"));
+        let _ = fs::remove_file(&tmp);
 
         let cycle = json!([
             { "id": "a", "ls": ".", "after": ["b"] },
