@@ -251,6 +251,24 @@ fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: Option<u64>, 
         Err(e) => return json!({ "id": id, "ok": false, "err": e.to_string() }),
     };
     let t0 = Instant::now();
+    // Drain stdout & stderr concurrently BEFORE waiting to prevent >64KB pipe-buffer deadlock.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_h = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_h = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = timeout_ms.map(Duration::from_millis);
     let mut timed_out = false;
     let status = if let Some(max_d) = deadline {
@@ -274,16 +292,10 @@ fn exec_cmd(step: &Value, cwd: Option<&str>, id: &str, timeout_ms: Option<u64>, 
     } else {
         child.wait().ok()
     };
+    let out_b = out_h.join().unwrap_or_default();
+    let err_b = err_h.join().unwrap_or_default();
     if timed_out {
         return json!({ "id": id, "ok": false, "timeout": true, "err": format!("timeout after {}ms", timeout_ms.unwrap()) });
-    }
-    let mut out_b = Vec::new();
-    let mut err_b = Vec::new();
-    if let Some(mut s) = child.stdout.take() {
-        let _ = s.read_to_end(&mut out_b);
-    }
-    if let Some(mut s) = child.stderr.take() {
-        let _ = s.read_to_end(&mut err_b);
     }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -489,5 +501,17 @@ mod tests {
         let (out, code) = execute_value(&payload);
         assert_eq!(code, 2);
         assert_eq!(out["results"][0]["timeout"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn cmd_large_stdout_and_stderr_do_not_deadlock() {
+        let payload = json!([{
+            "id": "bigpipe",
+            "cmd": ["python3", "-c", "import sys; sys.stdout.write('A'*262144); sys.stderr.write('E'*131072)"],
+            "timeout_ms": 5000
+        }]);
+        let (out, code) = execute_value(&payload);
+        assert_eq!(code, 0, "got: {out}");
+        assert_eq!(out["results"][0]["truncated"].as_bool(), Some(true));
     }
 }
