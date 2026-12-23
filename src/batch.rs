@@ -22,6 +22,8 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_PIPE_CAPTURE: usize = 4 * 1024 * 1024; // 4 MB cap in RAM; drain remainder safely
 const MAX_GREP_FILES: usize = 2000;
 const MAX_RAM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MB hard cap for in-RAM file cache
+const MAX_RAM_PAGES_BYTES: usize = 16 * 1024 * 1024; // 16 MB hard cap for #ref paged outputs
+const MAX_RAM_PAGES: usize = 256;
 const MAX_SEEN_ENTRIES: usize = 4096;
 
 struct RamCache {
@@ -29,6 +31,9 @@ struct RamCache {
     files: HashMap<PathBuf, (u64, Option<SystemTime>, Arc<str>)>,
     dirs: HashMap<PathBuf, (Option<SystemTime>, Arc<Vec<PathBuf>>)>,
     seen: HashMap<String, u64>,
+    next_page: u64,
+    pages_bytes: usize,
+    pages: HashMap<String, Arc<str>>,
 }
 
 fn ram_cache() -> &'static Mutex<RamCache> {
@@ -39,8 +44,32 @@ fn ram_cache() -> &'static Mutex<RamCache> {
             files: HashMap::new(),
             dirs: HashMap::new(),
             seen: HashMap::new(),
+            next_page: 1,
+            pages_bytes: 0,
+            pages: HashMap::new(),
         })
     })
+}
+
+fn store_ram_page(text: &str) -> String {
+    let mut c = match ram_cache().lock() {
+        Ok(g) => g,
+        Err(_) => return String::new(),
+    };
+    let handle = format!("#{}", c.next_page);
+    c.next_page += 1;
+    if c.pages.len() >= MAX_RAM_PAGES || c.pages_bytes + text.len() > MAX_RAM_PAGES_BYTES {
+        c.pages.clear();
+        c.pages_bytes = 0;
+    }
+    let arc: Arc<str> = Arc::from(text);
+    c.pages_bytes += arc.len();
+    c.pages.insert(handle.clone(), arc);
+    handle
+}
+
+fn get_ram_page(handle: &str) -> Option<Arc<str>> {
+    ram_cache().lock().ok()?.pages.get(handle).cloned()
 }
 
 fn fnv1a64(s: &str) -> u64 {
@@ -225,7 +254,61 @@ fn truncate_or_spill(id: &str, text: &str, spill_dir: Option<&Path>, cfg: Cfg) -
         }
         out.truncate(i);
     }
+    let page = store_ram_page(text);
+    if !page.is_empty() {
+        out.push_str(&format!("\n[page {page} | {}L | @p {page} a-b | @p {page} grep pat]", lines.len()));
+    }
     (out, true, spill_path)
+}
+
+fn exec_page(step: &Value, id: &str, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
+    let handle = step.get("page").and_then(Value::as_str).unwrap_or("").trim();
+    let Some(text) = get_ram_page(handle) else {
+        return json!({ "id": id, "ok": false, "err": format!("RAM page not found or evicted: {handle}") });
+    };
+    let body = if let Some(pat) = step.get("grep").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let needle_low: Vec<u8> = pat.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let ctx = step.get("ctx").and_then(Value::as_u64).unwrap_or(0).min(20) as usize;
+        let lines: Vec<&str> = text.lines().collect();
+        let m: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| contains_ci_ascii(l, &needle_low)).map(|(i, _)| i).collect();
+        if m.is_empty() {
+            String::new()
+        } else {
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for &mi in &m {
+                let lo = mi.saturating_sub(ctx);
+                let hi = (mi + ctx).min(lines.len() - 1);
+                if let Some(last) = spans.last_mut() {
+                    if lo <= last.1 + 1 {
+                        last.1 = hi;
+                        continue;
+                    }
+                }
+                spans.push((lo, hi));
+            }
+            let mset: HashSet<usize> = m.into_iter().collect();
+            let mut out = Vec::new();
+            for (lo, hi) in spans {
+                for li in lo..=hi {
+                    let mark = if mset.contains(&li) { '>' } else { ' ' };
+                    out.push(format!("{mark}{}:{}", li + 1, lines[li]));
+                }
+            }
+            out.join("\n")
+        }
+    } else if let Some(lr) = step.get("lines").and_then(Value::as_str) {
+        let (a, b) = parse_line_range(lr);
+        text.lines()
+            .enumerate()
+            .filter(|(i, _)| i + 1 >= a && i + 1 <= b)
+            .map(|(i, l)| format!("{}:{}", i + 1, l))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        text.to_string()
+    };
+    let (out, tr, sp) = truncate_or_spill(id, &body, spill_dir, cfg);
+    finish_res(id, true, out, tr, sp)
 }
 
 fn find_ci_bytes(hay: &[u8], needle_low: &[u8]) -> Option<usize> {
@@ -766,6 +849,8 @@ fn run_step(step: &Step, spill_dir: Option<&Path>, cfg: Cfg) -> Value {
         exec_replace(&step.raw, cwd, &step.id)
     } else if step.raw.get("brief").is_some() {
         exec_brief(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
+    } else if step.raw.get("page").is_some() {
+        exec_page(&step.raw, &step.id, spill_dir, cfg)
     } else {
         exec_cmd(&step.raw, cwd, &step.id, step.timeout_ms, spill_dir, cfg)
     }
@@ -995,6 +1080,17 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
             "@$" => json!({ "id": id, "cmd": ["sh", "-c", arg] }),
             "@!" => json!({ "id": id, "cmd": ["sh", "-c", arg], "allow_fail": true }),
             "@b" => json!({ "id": id, "brief": arg }),
+            "@p" => {
+                let mut it = arg.split_whitespace();
+                let Some(handle) = it.next() else { return Err("@p requires #N handle".into()) };
+                let mut v = json!({ "id": id, "page": handle });
+                match (it.next(), it.next()) {
+                    (Some("grep"), Some(pat)) => v["grep"] = json!(pat),
+                    (Some(lr), _) => v["lines"] = json!(lr),
+                    _ => {}
+                }
+                v
+            }
             other => return Err(format!("unknown @ directive: {other}")),
         };
         if !is_par && !cur_wave.is_empty() {
@@ -1016,7 +1112,7 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
     for line in src.lines() {
         let is_dir = matches!(
             line.split_whitespace().next(),
-            Some("@cd" | "@w" | "@s" | "@rn" | "@r" | "@g" | "@$" | "@!" | "@b")
+            Some("@cd" | "@w" | "@s" | "@rn" | "@r" | "@g" | "@$" | "@!" | "@b" | "@p")
         );
         if is_dir {
             flush(cur_kind.take(), &mut cur_body, &mut steps, &mut prev_wave, &mut cur_wave, &mut idx)?;
@@ -1037,6 +1133,7 @@ pub fn parse_at_blocks(src: &str) -> Result<Value, String> {
                 "@$" => "@$",
                 "@!" => "@!",
                 "@b" => "@b",
+                "@p" => "@p",
                 _ => return Err(format!("unknown @ directive: {tag}")),
             };
             cur_kind = Some((tag_static, rest.to_string()));
@@ -1204,6 +1301,17 @@ mod tests {
         assert_eq!(dc3, 0);
         assert!(d3["results"][0]["out"].as_str().unwrap().contains("changed"));
         let _ = fs::remove_file(&tmp);
+
+        // #ref RAM Paging test: store 80-line output -> page-in lines & grep -> missing handle error
+        let big: String = (1..=80).map(|i| format!("row {i} val={}", i * 2)).collect::<Vec<_>>().join("\n");
+        let h = store_ram_page(&big);
+        let (p1, pc1) = execute_value(&json!([{ "id": "p1", "page": h, "lines": "70-72" }]));
+        assert_eq!(pc1, 0, "got: {p1}");
+        assert!(p1["results"][0]["out"].as_str().unwrap().contains("70:row 70 val=140"));
+        let (p2, pc2) = execute_value(&json!([{ "id": "p2", "page": h, "grep": "val=100" }]));
+        assert_eq!(pc2, 0, "got: {p2}");
+        assert!(p2["results"][0]["out"].as_str().unwrap().contains(">50:row 50 val=100"));
+        assert_eq!(execute_value(&json!([{ "id": "p3", "page": "#999999" }])).1, 2);
 
         let cycle = json!([
             { "id": "a", "ls": ".", "after": ["b"] },
